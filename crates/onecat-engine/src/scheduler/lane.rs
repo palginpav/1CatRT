@@ -259,6 +259,7 @@ impl ContinuousScheduler {
             last_token_at: None,
             kv_len: job.computed_tokens,
             mtp_ready: false,
+            наблюдатель: Default::default(),
             generated_tokens: job.preempted_generated_tokens,
             all_tokens,
             penalty_counts,

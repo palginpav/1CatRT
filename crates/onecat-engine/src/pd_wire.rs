@@ -192,6 +192,7 @@ impl PdSamplingWire {
             top_logprobs: self.top_logprobs,
             n: 1,
             session_id: self.session_id,
+            защита: None,
         }
     }
 }

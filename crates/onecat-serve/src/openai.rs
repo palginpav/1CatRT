@@ -193,6 +193,9 @@ pub async fn chat_completions_handler(
         let mut choice_sampling = sampling.clone();
         choice_sampling.n = 1;
         choice_sampling.seed = seed;
+        if state.parser_family == crate::parsers::ParserFamily::Qwen4 {
+            state.engine.защита_чата(&mut choice_sampling, implicit_thinking, parse_tools);
+        }
         let base_mask = match state.prepare_request_token_mask(
             active_mask_constraint,
             has_tools,

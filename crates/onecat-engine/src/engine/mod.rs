@@ -99,6 +99,21 @@ pub struct OnecatEngine {
 }
 
 impl OnecatEngine {
+    /// Ограничено запросами Chat Completions для профиля Qwen4.
+    pub fn защита_чата(&self, sampling: &mut SamplingParams, reasoning: bool, tools: bool) {
+        if std::env::var("LLR_V2_GUARD").as_deref() == Ok("1")
+            && crate::scheduler::проверка_включена()
+        {
+            // У Tekken другой протокол границ рассуждения и вызова инструмента.
+            let OnecatTokenizer::HuggingFace(токенизатор) = self.tokenizer.as_ref() else {
+                return;
+            };
+            sampling.защита = crate::scheduler::защита::Профиль::новый(
+                Arc::clone(токенизатор), reasoning, tools,
+            );
+        }
+    }
+
     /// Boots the single-process multi-thread TP1/TP2/TP4 engine with default scheduler policies.
     pub fn start(config: EngineConfig) -> Result<Self> {
         Self::start_with_scheduler_config(config, SchedulerPolicyConfig::default())
