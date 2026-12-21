@@ -567,3 +567,55 @@ fn qwen35_dense_dflash2_profile_names_the_selector_draft_only_for_packs_with_the
         "{without_selector}"
     );
 }
+
+
+#[test]
+fn quokka_plan_uses_arena_and_requires_complete_native_mtp() {
+    use crate::{KvCodecKind, QuantScheme};
+    let tmp = TempDir::new("quokka_native_mtp");
+    let cfg_json = |profile| json!({
+        "architectures":["QuokkaForConditionalGeneration"], "model_type":"quokka",
+        "hidden_size":5120, "num_hidden_layers":96, "full_attention_interval":4,
+        "head_dim":256, "relay_after_layer":43, "mtp_num_hidden_layers":1,
+        "attn_output_gate":true, "llr_quokka_pack":profile,"max_position_embeddings":1048576,
+        "rope_parameters":{"rope_type":"yarn", "factor":4.0, "original_max_position_embeddings":262144,
+            "rope_theta":10000000,"partial_rotary_factor":0.25}
+    });
+    let cfg = EngineConfig {
+        pack_dir: tmp.0.clone(), tp_size:4, mtp_steps: 1, max_context:1048576,
+        max_concurrency:1, kv_codec:KvCodecKind::Int8PerTokenHead,
+        ..EngineConfig::default()
+    };
+    let hw = hw4_v100();
+    let model = ModelConfig::from_json_value(&cfg_json("a8g16")).unwrap();
+    fs::write(tmp.0.join("pack_meta.json"), br#"{"has_mtp":true}"#).unwrap();
+    assert!(SM70ExecutionPlan::resolve(&cfg, &hw, &model).is_err());
+    write_minimal_onecw(&tmp.0.join("rank0.1cw"), &["mtp.fc.weight"]);
+    assert!(SM70ExecutionPlan::resolve(&cfg, &hw, &model).is_err());
+    let tensors = ["mtp.fc.weight", "mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_hidden.weight",
+        "mtp.norm.weight", "mtp.layers.0.input_layernorm.weight", "mtp.layers.0.post_attention_layernorm.weight",
+        "mtp.layers.0.self_attn.q_norm.weight", "mtp.layers.0.self_attn.k_norm.weight",
+        "mtp.layers.0.self_attn.qkv_gate_proj.weight", "mtp.layers.0.self_attn.o_proj.weight",
+        "mtp.layers.0.mlp.gate_up_proj.weight", "mtp.layers.0.mlp.down_proj.weight"];
+    write_minimal_onecw(&tmp.0.join("rank0.1cw"), &tensors);
+    for (profile, quant_scheme) in [("a8g16", QuantScheme::W8A16), ("a4g32-i8g32", QuantScheme::W4A16)] {
+        let model = ModelConfig::from_json_value(&cfg_json(profile)).unwrap();
+        for kv_codec in [KvCodecKind::Int8PerTokenHead, KvCodecKind::Tq4Nc] {
+            for k in [0,1,3] {
+                let requested = EngineConfig {kv_codec, mtp_steps:k, ..cfg.clone()};
+                let plan = SM70ExecutionPlan::resolve(&requested, &hw, &model).unwrap();
+                assert_eq!(plan.vram.estimated_weights_bytes, 4096);
+                assert_eq!(plan.quant_scheme, quant_scheme);
+                assert_eq!(plan.max_context, 1048576);
+                assert_eq!(plan.mtp_steps, k);
+                assert_eq!(plan.accel.spec.policy, if k == 0 { SpecAccelPolicy::None } else { SpecAccelPolicy::MtpAutoregressive });
+            }
+        }
+        let too_long = EngineConfig { max_context: 1048577, ..cfg.clone() };
+        assert!(SM70ExecutionPlan::resolve(&too_long, &hw, &model).is_err());
+    }
+    let mut external = tensors.to_vec();
+    external.extend(["dflash2.meta", "dflash2.fc.weight"]);
+    write_minimal_onecw(&tmp.0.join("rank0.1cw"), &external);
+    assert!(SM70ExecutionPlan::resolve(&cfg, &hw, &model).is_err());
+}

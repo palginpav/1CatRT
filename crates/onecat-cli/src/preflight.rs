@@ -47,10 +47,12 @@ impl PreflightModel {
         default_k: usize,
     ) -> Result<usize> {
         if self.model_cfg.is_quokka() {
-            if self.external_dflash2 || requested.unwrap_or(0) != 0 {
-                bail!("Quokka требует --mtp-steps 0 без внешнего черновика");
+            if self.external_dflash2 {
+                bail!("Quokka: DFlash2 не поддерживается");
             }
-            return Ok(0);
+            let width = resolve_mtp_steps(Some(requested.unwrap_or(0)), pack, default_k)?;
+            self.model_cfg.validate_quokka_pack(pack, width)?;
+            return Ok(width);
         }
         resolve_mtp_steps(requested, pack, default_k)
     }
@@ -719,4 +721,28 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), before_entries);
     }
+
+    #[test]
+    fn quokka_preflight_keeps_default_mtp_disabled() {
+        let tmp = TmpGuard::new("quokka_width");
+        let v = json!({"architectures":["QuokkaForConditionalGeneration"],"model_type":"quokka",
+            "hidden_size":5120,"num_hidden_layers":96,"full_attention_interval":4,
+            "head_dim":256,"relay_after_layer":43,"mtp_num_hidden_layers":1,"attn_output_gate":true});
+        let mut pre = PreflightModel {
+            effective_model_dir:tmp.0.clone(), existing_pack_dir:tmp.0.clone(),
+            model_cfg:ModelConfig::from_json_value(&v).unwrap(), external_dflash2:false,
+        };
+        assert_eq!(pre.resolve_width(None, &tmp.0, 4).unwrap(), 0);
+        assert_eq!(pre.resolve_width(Some(0), &tmp.0, 4).unwrap(), 0);
+        assert!(pre.resolve_width(Some(1), &tmp.0, 4).is_err());
+        pre.external_dflash2 = true;
+        assert!(pre.resolve_width(Some(0), &tmp.0, 4).is_err());
+        let mut v = v;
+        v["llr_quokka_pack"] = json!("a8g16");
+        pre.model_cfg = ModelConfig::from_json_value(&v).unwrap();
+        pre.external_dflash2 = false;
+        assert!(pre.resolve_width(Some(0), &tmp.0, 4).is_err());
+        assert!(pre.resolve_width(Some(1), &tmp.0, 4).is_err());
+    }
+
 }

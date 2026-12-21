@@ -402,7 +402,11 @@ impl Qwen35DenseRank {
 
         // 4. Pre-allocate shared StepDeviceStaging, UnifiedLmHead, & VisionBridge
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
-        let graph_max_kv_len = plan.max_context.min(262_144) as i32;
+        let graph_max_kv_len = if model_cfg.is_quokka_pack() {
+            plan.max_context
+        } else {
+            plan.max_context.min(262_144)
+        } as i32;
         let max_logit_rows = max_batch.max(max_verify_tokens).max(1);
 
         let step_io = StepDeviceStaging::alloc(
@@ -479,6 +483,7 @@ impl Qwen35DenseRank {
             let params = MtpAllocParams {
                 tp_size,
                 hidden_size,
+                quantize_mtp_weights: !model_cfg.is_quokka_pack(),
                 mtp_steps,
                 mtp_max_batch,
                 max_batch,
@@ -597,7 +602,7 @@ impl Qwen35DenseRank {
         } else if resolved.relay.is_some() {
             accel.spec = AccelDecision::fallback(
                 SpecAccelPolicy::None,
-                "Quokka Relay: speculative decoding is unsupported",
+                "Quokka: native MTP disabled or unavailable",
             );
             accel.spec_draft_steps = 0;
         } else if accel.spec.policy == SpecAccelPolicy::DFlash2Parallel

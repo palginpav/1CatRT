@@ -29,6 +29,7 @@ use super::weights::quantize_mtp_layer_weights;
 pub(super) struct MtpAllocParams {
     pub(super) tp_size: usize,
     pub(super) hidden_size: i32,
+    pub(super) quantize_mtp_weights: bool,
     pub(super) mtp_steps: usize,
     pub(super) mtp_max_batch: usize,
     pub(super) max_batch: usize,
@@ -64,7 +65,11 @@ pub(super) fn init_mtp_runner_state(
     } else {
         (kv_arena.alloc_extra_layer(sess, stream)?, kv_arena.kv_codec)
     };
-    let quant_layer = quantize_mtp_layer_weights(sess, &weights, d_workspace, stream)?;
+    let quant_layer = if p.quantize_mtp_weights {
+        quantize_mtp_layer_weights(sess, &weights, d_workspace, stream)?
+    } else {
+        None
+    };
     let fc_buf_cols = if p.tp_size == 1 {
         2 * (p.hidden_size as usize)
     } else {
