@@ -29,10 +29,17 @@ pub struct VisionTensorEntry {
 /// Normalizes `"model.visual.*"` -> `"visual.*"` and flattens 5D/4D `patch_embed.proj.weight`
 /// (`[1152, 3, 2, 16, 16]` -> `[1152, 1536]`) for direct FP16 GEMM execution.
 pub fn collect_vision_tensors(src: &dyn WeightSource) -> Result<Vec<VisionTensorEntry>> {
+    collect_vision_tensors_impl(src, false)
+}
+
+fn collect_vision_tensors_impl(
+    src: &dyn WeightSource,
+    quokka: bool,
+) -> Result<Vec<VisionTensorEntry>> {
     let mut names: Vec<&str> = src
         .tensor_names()
         .into_iter()
-        .filter(|n| is_vision_key(n))
+        .filter(|n| is_vision_key(n) || (quokka && n.starts_with("model.image_tower.")))
         .collect();
     names.sort_unstable();
 
@@ -50,7 +57,15 @@ pub fn collect_vision_tensors(src: &dyn WeightSource) -> Result<Vec<VisionTensor
         let meta = src
             .meta(src_name)
             .ok_or_else(|| anyhow::anyhow!("missing vision tensor metadata '{src_name}'"))?;
-        let canon_name = canonicalize_vision_name(src_name);
+        // QuokkaImageTower наследует Qwen3_5VisionModel, меняется только префикс ключей.
+        let canon_name = if quokka {
+            src_name.strip_prefix("model.image_tower.").map_or_else(
+                || canonicalize_vision_name(src_name),
+                |rest| format!("visual.{rest}"),
+            )
+        } else {
+            canonicalize_vision_name(src_name)
+        };
         let scale_inv_key = if meta.dtype == SourceDtype::Fp8E4m3 {
             let sk = format!("{src_name}_scale_inv");
             if src.meta(&sk).is_some() {
@@ -83,7 +98,22 @@ pub fn emit_vision_tensors_for_rank(
     src: &dyn WeightSource,
     writer: &mut OnecwWriter,
 ) -> Result<usize> {
-    let entries = collect_vision_tensors(src)?;
+    emit_vision_tensors_for_rank_impl(src, writer, false)
+}
+
+pub(crate) fn emit_quokka_vision_tensors_for_rank(
+    src: &dyn WeightSource,
+    writer: &mut OnecwWriter,
+) -> Result<usize> {
+    emit_vision_tensors_for_rank_impl(src, writer, true)
+}
+
+fn emit_vision_tensors_for_rank_impl(
+    src: &dyn WeightSource,
+    writer: &mut OnecwWriter,
+    quokka: bool,
+) -> Result<usize> {
+    let entries = collect_vision_tensors_impl(src, quokka)?;
     let omit = writer.omits_replicated_bytes();
     for entry in &entries {
         if omit {

@@ -111,6 +111,10 @@ OnecatStatus onecat_gemm_fp8_grouped2_sm70(OnecatSession sess,
                                            OnecatStream stream);
 
 // ---- Fast Quantization & Bounded INT8 LM-Head Helpers ----
+OnecatStatus onecat_quokka_relay_fp16(void* residual, void* hidden,
+                                     const void* weight, const void* bias,
+                                     int rows, int width, OnecatStream stream);
+
 OnecatStatus onecat_fp16_absmax(const void* data, int64_t numel,
                                 float* dev_out_max, OnecatStream stream);
 

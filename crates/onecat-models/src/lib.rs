@@ -728,6 +728,11 @@ pub fn build_model_runner(
     plan: &SM70ExecutionPlan,
     rank: usize,
 ) -> Result<Box<dyn ModelRunner>> {
+    if model_cfg.is_quokka()
+        && (model_cfg.family != ModelFamily::Qwen35Dense || model_cfg.num_gdn_layers() == 0)
+    {
+        bail!("Quokka requires the hybrid Qwen35Dense runner");
+    }
     match model_cfg.family {
         ModelFamily::Qwen35Dense => {
             if model_cfg.num_gdn_layers() == 0 {

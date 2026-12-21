@@ -14,6 +14,8 @@ use crate::blocks::{
     DenseMlpWeights, HybridGdnPool, KvLayerStorage, PackedQpnWeight, PagedKvArena, VisionBridge,
 };
 
+use super::quokka::QuokkaRelayWeights;
+
 pub(super) enum GdnQkvzProj {
     Fused(LinearWeight),
     Separate {
@@ -303,6 +305,7 @@ pub(super) struct Qwen35Shared {
     pub(super) embed_tokens: DevicePtr,
     pub(super) final_norm: DevicePtr,
     pub(super) layers: Vec<DecoderLayerWeights>,
+    pub(super) relay: Option<QuokkaRelayWeights>,
 
     // Shared runtime tables & disjoint-slot KV/GDN arenas
     pub(super) cos_sin_cache: DeviceBuffer,

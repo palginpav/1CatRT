@@ -512,6 +512,7 @@ impl ModelConfig {
             eos_token_ids,
         };
         crate::mistral5_config::apply_mistral5_json_overrides(&mut cfg, root, text);
+        crate::quokka::настроить(&mut cfg, root, text, &mt_lc)?;
         Ok(cfg)
     }
 

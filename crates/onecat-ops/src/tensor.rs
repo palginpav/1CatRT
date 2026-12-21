@@ -215,3 +215,28 @@ pub fn tensor_unpack_fp16_scaled_to_fp32(
     })?;
     Ok(())
 }
+
+/// Quokka: преобразованный остаток в residual, hidden служит временным выходом.
+#[inline]
+pub fn quokka_relay_fp16(
+    residual: DeviceMutPtr,
+    hidden: DeviceMutPtr,
+    weight: DevicePtr,
+    bias: DevicePtr,
+    num_tokens: i32,
+    hidden_size: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_quokka_relay_fp16(
+            residual.as_mut_ptr(),
+            hidden.as_mut_ptr(),
+            weight.as_ptr(),
+            bias.as_ptr(),
+            num_tokens,
+            hidden_size,
+            stream,
+        )
+    })?;
+    Ok(())
+}

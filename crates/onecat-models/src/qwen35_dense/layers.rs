@@ -250,6 +250,10 @@ impl Qwen35ExecView<'_> {
             && num_seqs <= sh.gdn_pool.rbuf_nmax() as i32
             && num_tokens <= (sh.gdn_pool.rbuf_nmax() as i32) * 8;
         let mut hidden_k16_valid = false;
+        // SP оставляет в residual только строки своего rank. Для Relay нужен полный
+        // residual на каждой карте, включая все предыдущие обновления, поэтому SP
+        // запрещён для Quokka на обоих стыках всех слоёв.
+        let allow_prefill_sp = sh.relay.is_none();
 
         // 3. Execute all hybrid decoder layers
         for i in 0..num_layers {
@@ -304,7 +308,7 @@ impl Qwen35ExecView<'_> {
                 num_tokens,
                 did_attn_dp,
                 mlp_supports_k16(&sh.layers[i].mlp),
-                true,
+                allow_prefill_sp,
                 stream,
             )?;
 
@@ -506,7 +510,42 @@ impl Qwen35ExecView<'_> {
                 sh.final_norm
             };
             let next_attn_k16 = i + 1 < num_layers && attn_supports_k16(&sh.layers[i + 1].attn);
-            if let (Some(df_sh), Some(aux_taps)) = (sh.dflash2_shared.as_deref(), self.df_aux_taps)
+            if let Some(relay) = sh.relay.filter(|relay| relay.after_layer == i) {
+                self.all_reduce_add_rms_norm_target(
+                    comm,
+                    next_norm,
+                    num_tokens,
+                    did_mlp_dp,
+                    false,
+                    false,
+                    stream,
+                )?;
+                // Полный выход блока после TP-суммы и residual add. Relay использует
+                // hidden как временный буфер и заменяет residual для всех позиций.
+                ops_tensor::quokka_relay_fp16(
+                    DeviceMutPtr::from_buf(&sc.d_residual),
+                    DeviceMutPtr::from_buf(&sc.d_hidden),
+                    relay.weight,
+                    relay.bias,
+                    num_tokens,
+                    sh.hidden_size,
+                    stream,
+                )?;
+                ops_norm::rms_norm_fp16(
+                    &OnecatRmsNormDesc {
+                        input: sc.d_residual.as_ptr(),
+                        weight: next_norm.as_ptr(),
+                        output: sc.d_hidden.as_mut_ptr(),
+                        num_tokens,
+                        hidden_size: sh.hidden_size,
+                        eps: sh.rms_eps,
+                        gemma_style: sh.gemma_rms_norm,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+                hidden_k16_valid = false;
+            } else if let (Some(df_sh), Some(aux_taps)) = (sh.dflash2_shared.as_deref(), self.df_aux_taps)
             {
                 let (k16, used_prefill_sp) = self.ar_norm_target_with_sp_flag(
                     comm,
@@ -514,7 +553,7 @@ impl Qwen35ExecView<'_> {
                     num_tokens,
                     did_mlp_dp,
                     next_attn_k16,
-                    true,
+                    allow_prefill_sp,
                     stream,
                 )?;
                 hidden_k16_valid = k16;
@@ -534,7 +573,7 @@ impl Qwen35ExecView<'_> {
                     num_tokens,
                     did_mlp_dp,
                     next_attn_k16,
-                    true,
+                    allow_prefill_sp,
                     stream,
                 )?;
             }

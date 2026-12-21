@@ -79,7 +79,7 @@ impl ParserFamily {
             Some(Self::MuseGlimmer)
         } else if s.contains("qwen4") {
             Some(Self::Qwen4)
-        } else if s.contains("qwen") {
+        } else if s.contains("qwen") || s.contains("quokka") {
             Some(Self::Qwen)
         } else if s.contains("llama") {
             Some(Self::Generic)

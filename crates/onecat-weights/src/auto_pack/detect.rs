@@ -18,7 +18,7 @@ use crate::pack_mistral5::{Mistral5PackOptions, is_mistral5_params_json, pack_mi
 use crate::pack_muse_glimmer::{MuseGlimmerPackOptions, pack_muse_glimmer_to_onecw};
 use crate::pack_qwen4::{Qwen4PackOptions, pack_qwen4_to_onecw};
 use crate::safetensors::SafetensorsSource;
-use crate::source::WeightSource;
+use crate::source::{SourceDtype, WeightSource};
 
 use super::{HfPackOptions, PackSummary};
 
@@ -63,6 +63,10 @@ pub(super) fn build_hf_spec(
 
     let num_layers = req_usize(text, "num_hidden_layers")?;
     let hidden_size = req_usize(text, "hidden_size")?;
+    let is_quokka = is_quokka_arch(&arch);
+    if is_quokka {
+        validate_quokka_relay(text, src, num_layers, hidden_size)?;
+    }
     let num_heads = req_usize(text, "num_attention_heads")?;
     let num_kv_heads = opt_usize(text, "num_key_value_heads").unwrap_or(num_heads);
     let head_dim = opt_usize(text, "head_dim").unwrap_or_else(|| hidden_size / num_heads.max(1));
@@ -80,7 +84,12 @@ pub(super) fn build_hf_spec(
     let val_dim = linear_v_heads * linear_v_dim;
 
     let prefix = detect_hf_prefix(src);
-    let mtp_prefix = detect_mtp_prefix(src);
+    // У Quokka встроенная prediction_head используется только в отдельном режиме MTP.
+    let mtp_prefix = if is_quokka {
+        None
+    } else {
+        detect_mtp_prefix(src)
+    };
 
     let is_linear_layer = resolve_layer_types(text, src, &prefix, num_layers)?;
     if is_linear_layer.iter().any(|&is_lin| !is_lin) {
@@ -164,6 +173,68 @@ pub(super) fn build_hf_spec(
         lm_head_key,
         lm_head_sharded,
     })
+}
+
+pub(super) fn is_quokka_arch(arch: &str) -> bool {
+    arch.eq_ignore_ascii_case("QuokkaForConditionalGeneration")
+        || arch.eq_ignore_ascii_case("QuokkaForCausalLM")
+}
+
+pub(super) fn is_quokka_config(cfg_dir: &Path) -> Result<bool> {
+    let cfg_path = cfg_dir.join("config.json");
+    if !cfg_path.is_file() {
+        return Ok(false);
+    }
+    let root: Value = serde_json::from_str(&fs::read_to_string(&cfg_path)?)?;
+    Ok(root
+        .get("architectures")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .is_some_and(is_quokka_arch))
+}
+
+pub(super) fn validate_quokka_options(cfg_dir: &Path, opts: &HfPackOptions) -> Result<bool> {
+    let is_quokka = is_quokka_config(cfg_dir)?;
+    if is_quokka
+        && (opts.dflash2_dir.is_some() || opts.dspark_dir.is_some() || opts.embed_from.is_some())
+    {
+        bail!("Quokka does not support DFlash2, DSpark or embedding overlays");
+    }
+    Ok(is_quokka)
+}
+
+fn validate_quokka_relay(
+    text: &Value,
+    src: &SafetensorsSource,
+    num_layers: usize,
+    hidden_size: usize,
+) -> Result<()> {
+    // Контракт Quokka 1 40B: аффинное преобразование целого residual после блока 43.
+    if num_layers != 96 || hidden_size != 5120 {
+        bail!(
+            "Quokka Relay requires num_hidden_layers=96 and hidden_size=5120; got {num_layers} and {hidden_size}"
+        );
+    }
+    if req_usize(text, "relay_after_layer")? != 43 {
+        bail!("Quokka requires relay_after_layer=43");
+    }
+    for (name, shape) in [
+        ("model.relay.weight", &[hidden_size, hidden_size][..]),
+        ("model.relay.bias", &[hidden_size][..]),
+    ] {
+        let meta = src
+            .meta(name)
+            .ok_or_else(|| anyhow::anyhow!("Quokka missing required Relay tensor '{name}'"))?;
+        if meta.dtype != SourceDtype::F32 || meta.shape != shape {
+            bail!(
+                "Quokka Relay '{name}' must be F32 {shape:?}; got {:?} {:?}",
+                meta.dtype,
+                meta.shape
+            );
+        }
+    }
+    Ok(())
 }
 
 fn detect_hf_prefix(src: &SafetensorsSource) -> String {

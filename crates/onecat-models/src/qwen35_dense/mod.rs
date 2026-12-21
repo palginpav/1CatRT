@@ -17,6 +17,7 @@ mod mtp_layer;
 mod mtp_round;
 mod ops_helpers;
 mod prefill_lane;
+mod quokka;
 mod runner;
 mod types;
 mod weights;
@@ -186,7 +187,8 @@ impl Qwen35DenseRank {
         let stream = sess.compute_stream();
         // Detect DFlash2 sidecar whenever speculative decoding isn't disabled (`--mtp-steps 0`),
         // including dense/GGUF checkpoints with `mtp_num_hidden_layers == 0`.
-        let spec_requested = plan.mtp_steps > 0 || plan.accel.spec_draft_steps > 0;
+        let spec_requested =
+            resolved.relay.is_none() && (plan.mtp_steps > 0 || plan.accel.spec_draft_steps > 0);
         let df_meta_early = if spec_requested {
             detect_dflash2_meta(&arena, stream)?
         } else {
@@ -592,6 +594,12 @@ impl Qwen35DenseRank {
                     ),
                 );
             }
+        } else if resolved.relay.is_some() {
+            accel.spec = AccelDecision::fallback(
+                SpecAccelPolicy::None,
+                "Quokka Relay: speculative decoding is unsupported",
+            );
+            accel.spec_draft_steps = 0;
         } else if accel.spec.policy == SpecAccelPolicy::DFlash2Parallel
             || accel.spec.policy == SpecAccelPolicy::MtpAutoregressive
         {
@@ -627,6 +635,7 @@ impl Qwen35DenseRank {
             embed_tokens: resolved.embed_tokens,
             final_norm: resolved.final_norm,
             layers: resolved.layers,
+            relay: resolved.relay,
             cos_sin_cache,
             kv_arena,
             gdn_pool,

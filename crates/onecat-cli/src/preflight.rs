@@ -39,6 +39,23 @@ pub(crate) struct PreflightModel {
     pub(crate) external_dflash2: bool,
 }
 
+impl PreflightModel {
+    pub(crate) fn resolve_width(
+        &self,
+        requested: Option<usize>,
+        pack: &Path,
+        default_k: usize,
+    ) -> Result<usize> {
+        if self.model_cfg.is_quokka() {
+            if self.external_dflash2 || requested.unwrap_or(0) != 0 {
+                bail!("Quokka требует --mtp-steps 0 без внешнего черновика");
+            }
+            return Ok(0);
+        }
+        resolve_mtp_steps(requested, pack, default_k)
+    }
+}
+
 /// Performs deterministic, read-only model/pack/overlay preflight validation.
 ///
 /// Never creates `.1cw` packs, never touches `~/.cache/1cat/packs`, and never allocates GPU memory.
@@ -206,7 +223,7 @@ pub(crate) fn resolve_preflight_plan_with_scheduler(
     } else {
         EngineConfig::default().mtp_steps
     };
-    cfg.mtp_steps = resolve_mtp_steps(requested_mtp_steps, &pre.existing_pack_dir, default_k)?;
+    cfg.mtp_steps = pre.resolve_width(requested_mtp_steps, &pre.existing_pack_dir, default_k)?;
     cfg.model_path = pre.effective_model_dir.clone();
     cfg.pack_dir = pre.existing_pack_dir.clone();
     SM70ExecutionPlan::resolve_with_scheduler_config(

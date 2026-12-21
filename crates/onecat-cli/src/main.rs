@@ -28,7 +28,7 @@ use tracing_subscriber::EnvFilter;
 use crate::audit_ptx::{AuditPtxArgs, run_audit_ptx};
 use crate::bench::{BenchOptions, run_bench};
 use crate::cache_cmd::{
-    PackCliArgs, PackOverlayArgs, resolve_auto_tp, resolve_model_and_pack, resolve_mtp_steps,
+    PackCliArgs, PackOverlayArgs, resolve_auto_tp, resolve_model_and_pack,
     run_cache_clear, run_cache_ls, run_pack, run_rebalance_pp,
 };
 use crate::cli_args::{
@@ -326,7 +326,7 @@ async fn main() -> Result<()> {
                     overlays,
                 )?;
             let cfg = EngineConfig {
-                mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
+                mtp_steps: pre.resolve_width(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
                 model_path: effective_model_dir,
                 pack_dir: resolved_pack,
                 served_name: effective_served_name,
@@ -484,7 +484,7 @@ async fn main() -> Result<()> {
                     overlays,
                 )?;
             let cfg = EngineConfig {
-                mtp_steps: resolve_mtp_steps(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
+                mtp_steps: pre.resolve_width(mtp_steps, &resolved_pack, defaults.mtp_steps)?,
                 model_path: effective_model_dir,
                 pack_dir: resolved_pack,
                 served_name: effective_served_name,

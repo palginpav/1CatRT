@@ -510,7 +510,10 @@ fn compute_generic_vram_budget(
     } else {
         0.0
     };
-    let aux_vision_ple_bytes = if model_cfg.family == ModelFamily::Gemma4 {
+    let aux_vision_ple_bytes = if model_cfg.is_quokka() {
+        // Полная копия Relay FP32 и исходная башня изображения на каждой карте.
+        (h * h + h) * 4.0 + 922_000_000.0
+    } else if model_cfg.family == ModelFamily::Gemma4 {
         let ple_bytes = if model_cfg.num_experts == 0 && model_cfg.hidden_size <= 2560 {
             (model_cfg.vocab_size as f64) * (model_cfg.num_hidden_layers as f64) * 256.0 * 2.0
         } else {
