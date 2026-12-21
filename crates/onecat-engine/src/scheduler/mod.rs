@@ -10,6 +10,11 @@ mod commit;
 mod detokenizer;
 mod lane;
 mod loop_guard;
+#[path = "защита.rs"]
+pub mod защита;
+pub(crate) fn проверка_включена() -> bool {
+    loop_guard::loop_guard_enabled()
+}
 mod pd_handoff;
 mod policy;
 mod preempt;
@@ -115,6 +120,7 @@ pub(super) struct ActiveSequence {
     pub(super) kv_len: usize,
     /// True iff MTP KV cache is strictly synchronized at `kv_len` and `(m_{kv_len-1}, draft_0)` is valid.
     pub(super) mtp_ready: bool,
+    pub(super) наблюдатель: защита::Наблюдатель,
     pub(super) generated_tokens: Vec<i32>,
     pub(super) all_tokens: Vec<i32>,
     /// Incrementally maintained unique token counts (`0` = prompt-only, `>0` = generated count),
@@ -1257,6 +1263,7 @@ impl ContinuousScheduler {
                 last_token_at: None,
                 kv_len: plan.cached_tokens,
                 mtp_ready: false,
+                наблюдатель: Default::default(),
                 generated_tokens: entry.preempted_generated_tokens,
                 all_tokens,
                 penalty_counts,

@@ -27,7 +27,7 @@ use crate::source::{SourceFormat, WeightSource};
 mod detect;
 mod pack;
 
-use detect::{build_hf_spec, dispatch_specialized_family};
+use detect::{build_hf_spec, dispatch_specialized_family, is_quokka_config};
 use pack::{create_hf_writer, emit_hf_replicated_phase, emit_hf_sharded_phase, pack_hf_rank};
 
 /// Extended options for pure-Rust HuggingFace Safetensors -> `.1cw` packing across all families.
@@ -150,6 +150,8 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         model_path
     };
     let base_tag = match fmt {
+        // Старые упаковки общего dense-пути не содержат обязательного Relay.
+        SourceFormat::Safetensors if is_quokka_config(cfg_dir)? => "auto_v2_st_quokka_relay_fp32",
         SourceFormat::Safetensors if detect_wna16_config(cfg_dir)?.is_some() => "auto_v21_wna16",
         SourceFormat::Safetensors => "auto_v2_st",
         SourceFormat::Gguf => "auto_v22_gguf",
@@ -261,12 +263,16 @@ pub fn pack_hf_safetensors_with_options(
         model_path
     };
 
+    let is_quokka = detect::validate_quokka_options(cfg_dir, opts)?;
     // Route specialized MoE / MLA families (Qwen4-MoE, DeepSeek-V4.1, DSpark5) first.
-    if let Some(routed) = dispatch_specialized_family(cfg_dir, out_dir, opts)? {
+    if !is_quokka && let Some(routed) = dispatch_specialized_family(cfg_dir, out_dir, opts)? {
         return Ok(routed);
     }
     // Route dense WNA16 (AWQ / GPTQ / W4A16 / W8A16) HF checkpoints to pure-Rust WNA16 packer.
     if let Some(wna16_cfg) = detect_wna16_config(cfg_dir)? {
+        if is_quokka {
+            bail!("Quokka WNA16 packing is unsupported");
+        }
         return pack_wna16_to_onecw(model_path, cfg_dir, out_dir, &wna16_cfg, opts);
     }
 

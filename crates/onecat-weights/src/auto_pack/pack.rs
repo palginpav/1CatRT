@@ -15,11 +15,11 @@ use crate::hf_linear::{
 };
 use crate::onecw_writer::{OnecwWriteStats, OnecwWriter};
 use crate::pack_ops::{bytes_to_f32, bytes_to_fp16};
-use crate::pack_vision::emit_vision_tensors_for_rank;
+use crate::pack_vision::{emit_quokka_vision_tensors_for_rank, emit_vision_tensors_for_rank};
 use crate::safetensors::SafetensorsSource;
 use crate::source::{SourceDtype, WeightSource};
 
-use super::detect::HfPackSpec;
+use super::detect::{HfPackSpec, is_quokka_arch};
 
 pub(super) fn create_hf_writer(
     spec: &HfPackSpec,
@@ -66,6 +66,10 @@ pub(super) fn emit_hf_replicated_phase(
         emit_replicated_fp16(writer, src, lmk, "lm_head.weight")?;
     }
     emit_replicated_fp16(writer, src, &spec.norm_key, "norm.weight")?;
+    let is_quokka = is_quokka_arch(&spec.arch);
+    if is_quokka {
+        emit_quokka_relay(writer, src)?;
+    }
 
     for i in 0..spec.num_layers {
         let lp = format!("{}.layers.{i}", spec.prefix);
@@ -130,10 +134,42 @@ pub(super) fn emit_hf_replicated_phase(
             }
         }
     }
-    if src.meta("model.visual.patch_embed.proj.weight").is_some()
+    if is_quokka {
+        emit_quokka_vision_tensors_for_rank(src, writer)?;
+    } else if src.meta("model.visual.patch_embed.proj.weight").is_some()
         || src.meta("visual.patch_embed.proj.weight").is_some()
     {
         emit_vision_tensors_for_rank(src, writer)?;
+    }
+    Ok(())
+}
+
+fn emit_quokka_relay(writer: &mut OnecwWriter, src: &SafetensorsSource) -> Result<()> {
+    // Копируем байты F32 без преобразования, в общую реплицируемую область arena.
+    // Форму и тип уже проверили в build_hf_spec до создания rank-файлов.
+    for (src_name, canon_name) in [
+        ("model.relay.weight", "relay.weight"),
+        ("model.relay.bias", "relay.bias"),
+    ] {
+        let meta = src
+            .meta(src_name)
+            .ok_or_else(|| anyhow::anyhow!("Quokka missing required Relay tensor '{src_name}'"))?;
+        let raw = if writer.omits_replicated_bytes() {
+            None
+        } else {
+            Some(src.read_tensor_vec(src_name)?)
+        };
+        writer.add_tensor(
+            canon_name,
+            raw.as_deref(),
+            "fp32",
+            "row_major",
+            meta.shape.iter().map(|&d| d as i64).collect(),
+            meta.byte_len as u64,
+            true,
+            1.0,
+            false,
+        )?;
     }
     Ok(())
 }

@@ -54,6 +54,7 @@ fn make_seq(id: u64, prompt_len: usize, processed: usize, admitted_at: Instant) 
         last_token_at: None,
         kv_len: processed,
         mtp_ready: false,
+        наблюдатель: Default::default(),
         generated_tokens: Vec::new(),
         all_tokens: vec![42; prompt_len],
         penalty_counts: Default::default(),
@@ -590,3 +591,7 @@ fn scheduler_telemetry_tracks_phase_shares_itl_and_preemptions() {
     assert!(snap.itl_p50_ms >= 0.0 && snap.itl_max_ms >= snap.itl_p50_ms);
     let _ = make_req(99, vec![1; 4], 1);
 }
+
+#[cfg(test)]
+#[path = "защита_v8_tests.rs"]
+mod защита_v8;

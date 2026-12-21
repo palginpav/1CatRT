@@ -9,8 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base64::Engine as _;
-use onecat_engine::request::TokenMaskProvider;
-use onecat_engine::{MAX_TOP_LOGPROBS, SamplingParams};
+use onecat_engine::{MAX_TOP_LOGPROBS, SamplingParams, request::TokenMaskProvider};
 use serde_json::Value;
 
 use crate::parsers::ParserFamily;
@@ -255,6 +254,7 @@ pub(crate) fn build_sampling_params(inp: SamplingInput<'_>) -> SamplingParams {
         top_logprobs: inp.top_logprobs.unwrap_or(0).min(MAX_TOP_LOGPROBS),
         n: inp.n.unwrap_or(1).clamp(1, MAX_CHOICES_N),
         session_id: inp.session_id,
+        защита: None,
     }
 }
 

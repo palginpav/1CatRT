@@ -331,6 +331,13 @@ impl SM70ExecutionPlan {
 
         // 4. Deterministic capability-family kernel selection
         let gemm_kernel = match model_cfg.quant_scheme {
+            QuantScheme::W4A16 if model_cfg.is_quokka_pack() => {
+                if config.repack_qpn2_on_load {
+                    "sm70_wna16_u4_u8_qpn_decode + cublaslt_fp16_prefill"
+                } else {
+                    "sm70_wna16_u4_u8_rowmajor_decode + cublaslt_fp16_prefill"
+                }
+            }
             QuantScheme::Nvfp4 => {
                 if config.repack_qpn2_on_load {
                     "sm70_nvfp4_qpn2_decode + cublaslt_fp16_prefill"
@@ -475,6 +482,18 @@ impl SM70ExecutionPlan {
             sampler: "sm70_gpu_sampler_topk_topp".to_string(),
         };
 
+        if model_cfg.is_quokka() {
+            let pack_dir = if config.pack_dir.as_os_str().is_empty() {
+                model_cfg.sources.pack_dir.as_path()
+            } else {
+                config.pack_dir.as_path()
+            };
+            model_cfg.validate_quokka_pack(pack_dir, config.mtp_steps)?;
+            anyhow::ensure!(
+                config.max_context <= model_cfg.max_position_embeddings,
+                "Quokka: --max-context превышает настроенное окно RoPE"
+            );
+        }
         let accel = AccelerationRegistry::resolve(config, hw_infos, model_cfg);
         let mtp_steps = if accel.spec.active
             && matches!(

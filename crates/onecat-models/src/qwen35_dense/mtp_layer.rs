@@ -423,7 +423,8 @@ impl Qwen35ExecView<'_> {
                     | (mtp.weights.input_layernorm.as_ptr() as usize)
                     | (mtp.weights.post_attention_layernorm.as_ptr() as usize)
                     | (mtp.weights.final_norm.as_ptr() as usize);
-                let can_prefill_sp = (sh.tp_size == 2 || sh.tp_size == 4)
+                let can_prefill_sp = sh.relay.is_none()
+                    && (sh.tp_size == 2 || sh.tp_size == 4)
                     && (num_tokens as usize).is_multiple_of(sh.tp_size)
                     && (h & 7) == 0
                     && h <= 8192
@@ -681,7 +682,7 @@ impl Qwen35ExecView<'_> {
             attn_tokens,
             did_mtp_attn_dp,
             supports_k16_activation(mlp_gate_up_w),
-            true,
+            sh.relay.is_none(),
             stream,
         )?;
 
@@ -757,7 +758,7 @@ impl Qwen35ExecView<'_> {
             attn_tokens,
             did_mtp_mlp_dp,
             false,
-            true,
+            sh.relay.is_none(),
             stream,
         )?;
         Ok(())

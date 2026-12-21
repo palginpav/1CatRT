@@ -775,3 +775,6 @@ fn auto_pack_dequantizes_fp8_lm_head_with_bf16_per_channel_scale_tp1_and_tp2() {
         (0.5, 5.0, 8.0)
     );
 }
+
+#[path = "auto_pack_quokka_tests.rs"]
+mod quokka;

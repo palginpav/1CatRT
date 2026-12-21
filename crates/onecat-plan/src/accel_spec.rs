@@ -59,12 +59,51 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) use_hc: bool,
     pub(crate) has_qsa_indexer: bool,
     pub(crate) mtp_kv_layers: usize,
+    pub(crate) has_quokka_mtp: bool,
     pub(crate) has_raw_nvfp4_moe: bool,
     pub(crate) has_fp8_block_moe: bool,
     /// Optional `(df_num_layers, df_kv_heads_total, df_head_dim)` read from `dflash2.config_meta`.
     pub(crate) df_kv_geom: Option<(usize, usize, usize)>,
     /// Optional DFlash2 sliding window (`meta[10]`) read from `dflash2.config_meta` when >= 44 B.
     pub(crate) df_sliding_window: Option<i32>,
+}
+
+/// Native Quokka head is bound by the Qwen35 MTP runner, not by an external drafter.
+fn quokka_mtp_present(tensors: &[MinimalTensorMeta]) -> bool {
+    let names: std::collections::HashSet<&str> = tensors.iter().map(|t| t.name.as_str()).collect();
+    let linear = |prefix: &str| {
+        names.contains(format!("{prefix}.weight").as_str())
+            || (names.contains(format!("{prefix}.qweight").as_str())
+                && names.contains(format!("{prefix}.scales").as_str()))
+            || (names.contains(format!("{prefix}.weight_packed").as_str())
+                && names.contains(format!("{prefix}.weight_scale").as_str()))
+    };
+    [
+        "mtp.pre_fc_norm_embedding.weight",
+        "mtp.pre_fc_norm_hidden.weight",
+        "mtp.norm.weight",
+        "mtp.layers.0.input_layernorm.weight",
+        "mtp.layers.0.post_attention_layernorm.weight",
+        "mtp.layers.0.self_attn.q_norm.weight",
+        "mtp.layers.0.self_attn.k_norm.weight",
+    ]
+    .iter()
+    .all(|name| names.contains(name))
+        && [
+            "mtp.fc",
+            "mtp.layers.0.self_attn.o_proj",
+            "mtp.layers.0.mlp.gate_up_proj",
+            "mtp.layers.0.mlp.down_proj",
+        ]
+        .iter()
+        .all(|name| linear(name))
+        && (linear("mtp.layers.0.self_attn.qkv_gate_proj")
+            || ((linear("mtp.layers.0.self_attn.q_qgate_proj")
+                || (linear("mtp.layers.0.self_attn.q_proj")
+                    && linear("mtp.layers.0.self_attn.q_gate_proj")))
+                && (linear("mtp.layers.0.self_attn.kv_proj")
+                    || (linear("mtp.layers.0.self_attn.k_proj")
+                        && linear("mtp.layers.0.self_attn.v_proj")))))
 }
 
 /// Inspects `rank0.1cw`'s 80-byte fixed header + JSON manifest when present to detect actual
@@ -222,6 +261,7 @@ pub(crate) fn probe_onecw_pack(pack_dir: &Path) -> Option<OnecwPackProbe> {
         use_hc,
         has_qsa_indexer,
         mtp_kv_layers,
+        has_quokka_mtp: has_mtp_fc && quokka_mtp_present(&manifest.tensors),
         has_raw_nvfp4_moe,
         has_fp8_block_moe,
         df_kv_geom,
@@ -257,6 +297,18 @@ pub(crate) fn resolve_drafter_presence(
     } else {
         model_cfg.sources.pack_dir.as_path()
     };
+    if model_cfg.is_quokka() {
+        let has_mtp = model_cfg.is_quokka_pack()
+            && model_cfg.mtp_num_hidden_layers == 1
+            && !model_cfg.has_dflash2
+            && probe_onecw_pack(pack_dir).is_some_and(|p| {
+                p.has_quokka_mtp && !p.drafters.has_dflash2 && !p.drafters.has_dspark
+            });
+        return DrafterPresence {
+            has_mtp,
+            ..Default::default()
+        };
+    }
     let onecw = probe_onecw_drafters(pack_dir);
     let pack_meta = ModelConfig::pack_metadata(pack_dir);
     let meta_has_dflash2 = pack_meta

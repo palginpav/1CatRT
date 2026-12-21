@@ -776,3 +776,24 @@ fn chat_sse_continuous_usage_stats_emits_cumulative_usage_every_chunk() {
     assert_eq!(cf["usage"]["completion_tokens"], 3);
     assert_eq!(cf["choices"][0]["finish_reason"], "stop");
 }
+
+#[test]
+fn защита_v8_сигнал_sse() {
+    for (reason, label) in [
+        (FinishReason::Length, "length"),
+        (FinishReason::Repetition, "repetition"),
+        (FinishReason::Stop, "stop"),
+    ] {
+        let parser = OutputStreamParser::new(ParserFamily::Qwen4, true, true, true);
+        let mut driver = ChatSseDriver::new("one".into(), "qwen4".into(), 10, true, 30, parser);
+        let mut output = driver.push_token("Проверка.", None, 30, 1);
+        output.extend(driver.push_token(" Ход.", Some(reason), 30, 2));
+        let parse = |s: &String| serde_json::from_str::<Value>(s).unwrap();
+        let json: Vec<_> = output.iter().map(parse).collect();
+        let finish = json
+            .iter()
+            .filter_map(|x| x["choices"][0]["finish_reason"].as_str());
+        assert!(finish.eq([label]));
+        assert_eq!(json.last().unwrap()["usage"]["completion_tokens"], 2);
+    }
+}

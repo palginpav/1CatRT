@@ -74,7 +74,7 @@ impl TemplateFamily {
             Some(Self::Llama3)
         } else if s.contains("qwen4") {
             Some(Self::Qwen4)
-        } else if s.contains("qwen") {
+        } else if s.contains("qwen") || s.contains("quokka") {
             Some(Self::QwenChatMl)
         } else {
             None

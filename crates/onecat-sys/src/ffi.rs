@@ -6537,6 +6537,15 @@ unsafe extern "C" {
         desc: *const OnecatGemmFp8Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_quokka_relay_fp16(
+        residual: *mut c_void,
+        hidden: *mut c_void,
+        weight: *const c_void,
+        bias: *const c_void,
+        rows: i32,
+        width: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_fp16_absmax(
         data: *const c_void,
         numel: i64,

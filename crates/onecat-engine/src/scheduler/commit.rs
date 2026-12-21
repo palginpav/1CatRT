@@ -458,6 +458,24 @@ impl ContinuousScheduler {
             || seq.all_tokens.len() >= max_context
         {
             Some(FinishReason::Length)
+        } else if let Some(profile) = &seq.req.sampling.защита {
+            if seq.req.cancel.is_cancelled() {
+                Some(FinishReason::Cancelled)
+            } else if let Some((guard, period)) =
+                seq.наблюдатель
+                    .шаг(profile, &seq.generated_tokens, seq.req.token_mask.is_some())
+            {
+                warn!(
+                    seq_id = seq.req.id,
+                    generated = seq.generated_tokens.len(),
+                    guard,
+                    period,
+                    "LLRunner V8: repetition"
+                );
+                Some(FinishReason::Repetition)
+            } else {
+                None
+            }
         } else if seq.req.token_mask.is_none()
             && let Some((period, repeats)) =
                 super::loop_guard::check_verbatim_loop(&seq.generated_tokens)

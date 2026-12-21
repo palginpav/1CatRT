@@ -250,9 +250,23 @@ impl Qwen35ExecView<'_> {
             && num_seqs <= sh.gdn_pool.rbuf_nmax() as i32
             && num_tokens <= (sh.gdn_pool.rbuf_nmax() as i32) * 8;
         let mut hidden_k16_valid = false;
+        use super::quokka::PrefillMode;
+        // Выбор для целого шага, без перехода с частичного остатка на обычный AR.
+        let mode = sh.quokka_prefill.partition(
+            num_tokens,
+            sh.hidden_size,
+            num_seqs,
+            sh.tp_size,
+            max_q_len,
+            sh.quokka_prefill != PrefillMode::Base
+                && num_tokens > 256
+                && comm.and_then(DirectPushMailbox::query).is_some(),
+        );
 
-        // 3. Execute all hybrid decoder layers
         for i in 0..num_layers {
+            let allow_prefill_sp = sh.relay.is_none()
+                || mode == PrefillMode::All
+                || (mode == PrefillMode::Suffix && sh.relay.is_some_and(|r| i > r.after_layer));
             if pacer.before_layer(i)? {
                 return Ok(false);
             }
@@ -304,7 +318,7 @@ impl Qwen35ExecView<'_> {
                 num_tokens,
                 did_attn_dp,
                 mlp_supports_k16(&sh.layers[i].mlp),
-                true,
+                allow_prefill_sp,
                 stream,
             )?;
 
@@ -506,7 +520,56 @@ impl Qwen35ExecView<'_> {
                 sh.final_norm
             };
             let next_attn_k16 = i + 1 < num_layers && attn_supports_k16(&sh.layers[i + 1].attn);
-            if let (Some(df_sh), Some(aux_taps)) = (sh.dflash2_shared.as_deref(), self.df_aux_taps)
+            if let Some(relay) = sh.relay.filter(|relay| relay.after_layer == i) {
+                self.all_reduce_add_rms_norm_target(
+                    comm,
+                    next_norm,
+                    num_tokens,
+                    did_mlp_dp,
+                    false,
+                    allow_prefill_sp,
+                    stream,
+                )?;
+                let split = matches!(mode, PrefillMode::Relay | PrefillMode::All);
+                let local_rows = if split { num_tokens / 4 } else { num_tokens };
+                let count = local_rows as usize * sh.hidden_size as usize;
+                let offset = if split { sh.rank * count * 2 } else { 0 };
+                ops_tensor::quokka_relay_fp16(
+                    DeviceMutPtr::from_buf_offset(&sc.d_residual, offset),
+                    DeviceMutPtr::from_buf_offset(&sc.d_hidden, offset),
+                    relay.weight,
+                    relay.bias,
+                    local_rows,
+                    sh.hidden_size,
+                    stream,
+                )?;
+                if split {
+                    // In-place AllGather: send_buf совпадает с собственной полосой recv_buf.
+                    onecat_ops::comm::all_gather(
+                        crate::blocks::require_comm(comm, "Quokka Relay")?,
+                        DevicePtr::from_buf_offset(&sc.d_residual, offset),
+                        DeviceMutPtr::from_buf(&sc.d_residual),
+                        count,
+                        onecat_ops::OnecatDtype::ONECAT_DTYPE_FP16,
+                        stream,
+                    )?;
+                }
+                ops_norm::rms_norm_fp16(
+                    &OnecatRmsNormDesc {
+                        input: sc.d_residual.as_ptr(),
+                        weight: next_norm.as_ptr(),
+                        output: sc.d_hidden.as_mut_ptr(),
+                        num_tokens,
+                        hidden_size: sh.hidden_size,
+                        eps: sh.rms_eps,
+                        gemma_style: sh.gemma_rms_norm,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+                hidden_k16_valid = false;
+            } else if let (Some(df_sh), Some(aux_taps)) =
+                (sh.dflash2_shared.as_deref(), self.df_aux_taps)
             {
                 let (k16, used_prefill_sp) = self.ar_norm_target_with_sp_flag(
                     comm,
@@ -514,7 +577,7 @@ impl Qwen35ExecView<'_> {
                     num_tokens,
                     did_mlp_dp,
                     next_attn_k16,
-                    true,
+                    allow_prefill_sp,
                     stream,
                 )?;
                 hidden_k16_valid = k16;
@@ -534,7 +597,7 @@ impl Qwen35ExecView<'_> {
                     num_tokens,
                     did_mlp_dp,
                     next_attn_k16,
-                    true,
+                    allow_prefill_sp,
                     stream,
                 )?;
             }

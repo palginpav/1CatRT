@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.0.0 — Qwen3.5 / Qwen3.8 Dense weight binding & boot-time NVFP4/INT8 quantization.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::tensor as ops_tensor;
@@ -19,6 +19,7 @@ use crate::blocks::dense_ops::prepack_fp8_qpn8_in_place;
 use crate::blocks::dflash2::has_dflash2_weights;
 use crate::blocks::{DenseMlpWeights, resolve_dense_mlp, resolve_linear_lm_head};
 
+use super::quokka::{QuokkaRelayWeights, resolve_quokka_relay};
 use super::types::{
     AttnBlockWeights, DecoderLayerWeights, FullAttnLayerWeights, FullAttnQkvProj, GdnBaProj,
     GdnLayerWeights, GdnQkvzProj, KvProj, MtpQuantizedLayer, MtpWeights, QuantizedMtpWeight,
@@ -32,6 +33,7 @@ pub(super) struct ResolvedWeights {
     pub(super) lm_head_sharded: bool,
     pub(super) final_norm: DevicePtr,
     pub(super) layers: Vec<DecoderLayerWeights>,
+    pub(super) relay: Option<QuokkaRelayWeights>,
     pub(super) num_kv_layers: usize,
     pub(super) num_gdn_layers: usize,
     pub(super) mtp_weights: Option<MtpWeights>,
@@ -46,6 +48,7 @@ pub(super) fn resolve_weights(
     let tp_size = plan.tp_size;
     let vocab_size = model_cfg.vocab_size as i32;
     let hidden_size = model_cfg.hidden_size as i32;
+    let relay = resolve_quokka_relay(model_cfg.is_quokka(), |name| arena.get(name))?;
 
     // 1. Bind global embeddings, lm_head (FP16 or quantized GGUF/NVFP4/FP8), and final norm
     let (_, embed_raw) = arena.get("embed_tokens.weight")?;
@@ -175,9 +178,14 @@ pub(super) fn resolve_weights(
     // 3. Resolve optional MTP weights when plan enables spec decode, DFlash2 sidecar is absent,
     //    AND .1cw pack contains `mtp.fc`. When DFlash2 weights are packed alongside a Qwen3.5/3.8
     //    base checkpoint (Safetensors or GGUF), DFlash2 takes precedence over native MTP-4.
-    let spec_requested = plan.mtp_steps > 0 || plan.accel.spec_draft_steps > 0;
-    let dflash2_present = spec_requested && has_dflash2_weights(arena);
-    let mtp_weights = if plan.mtp_steps > 0 && !dflash2_present {
+    let spec_requested = (relay.is_none() || model_cfg.is_quokka_pack())
+        && (plan.mtp_steps > 0 || plan.accel.spec_draft_steps > 0);
+    let dflash2_present = has_dflash2_weights(arena);
+    ensure!(
+        relay.is_none() || !dflash2_present,
+        "Quokka: DFlash2 не поддерживается"
+    );
+    let mtp_weights = if spec_requested && plan.mtp_steps > 0 && !dflash2_present {
         if let Some(fc) = LinearWeight::resolve_opt(arena, "mtp.fc") {
             let (_, pre_fc_norm_embedding) = arena.get("mtp.pre_fc_norm_embedding.weight")?;
             let (_, pre_fc_norm_hidden) = arena.get("mtp.pre_fc_norm_hidden.weight")?;
@@ -214,6 +222,10 @@ pub(super) fn resolve_weights(
                 final_norm: DevicePtr::from_raw(mtp_final_norm),
             })
         } else {
+            ensure!(
+                !model_cfg.is_quokka_pack(),
+                "Quokka: отсутствует вес mtp.fc"
+            );
             if rank == 0 {
                 warn!(
                     "plan requested mtp_steps={}, but mtp.* tensors are absent in .1cw pack; disabling MTP (re-pack with `onecat pack`)",
@@ -234,6 +246,7 @@ pub(super) fn resolve_weights(
         lm_head_sharded,
         final_norm,
         layers,
+        relay,
         num_kv_layers,
         num_gdn_layers,
         mtp_weights,

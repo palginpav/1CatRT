@@ -513,7 +513,10 @@ fn compute_generic_vram_budget(
     } else {
         0.0
     };
-    let aux_vision_ple_bytes = if model_cfg.family == ModelFamily::Gemma4 {
+    let aux_vision_ple_bytes = if model_cfg.is_quokka() {
+        // Полная копия Relay FP32 и исходная башня изображения на каждой карте.
+        (h * h + h) * 4.0 + 922_000_000.0
+    } else if model_cfg.family == ModelFamily::Gemma4 {
         let ple_bytes = if model_cfg.num_experts == 0 && model_cfg.hidden_size <= 2560 {
             (model_cfg.vocab_size as f64) * (model_cfg.num_hidden_layers as f64) * 256.0 * 2.0
         } else {
@@ -566,8 +569,23 @@ fn compute_generic_vram_budget(
         local_q,
         model_cfg.head_dim,
     );
-    let activation_workspace_bytes =
-        act_buffers + logits_bytes + dequant_workspace + cuda_runtime_overhead + dcp_scratch_bytes;
+    let extended_rope_bytes =
+        if model_cfg.is_quokka_pack() && model_cfg.max_position_embeddings > 262144 {
+            let context = if config.max_context == 0 {
+                model_cfg.max_position_embeddings
+            } else {
+                config.max_context
+            };
+            context.saturating_sub(262144) as u64 * model_cfg.rotary_dim as u64 * 4
+        } else {
+            0
+        };
+    let activation_workspace_bytes = act_buffers
+        + logits_bytes
+        + dequant_workspace
+        + cuda_runtime_overhead
+        + dcp_scratch_bytes
+        + extended_rope_bytes;
 
     let gdn_replay = mtp_steps > 0
         && mtp_steps < 8

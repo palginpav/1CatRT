@@ -17,6 +17,7 @@ mod mtp_layer;
 mod mtp_round;
 mod ops_helpers;
 mod prefill_lane;
+mod quokka;
 mod runner;
 mod types;
 mod weights;
@@ -186,7 +187,8 @@ impl Qwen35DenseRank {
         let stream = sess.compute_stream();
         // Detect DFlash2 sidecar whenever speculative decoding isn't disabled (`--mtp-steps 0`),
         // including dense/GGUF checkpoints with `mtp_num_hidden_layers == 0`.
-        let spec_requested = plan.mtp_steps > 0 || plan.accel.spec_draft_steps > 0;
+        let spec_requested =
+            resolved.relay.is_none() && (plan.mtp_steps > 0 || plan.accel.spec_draft_steps > 0);
         let df_meta_early = if spec_requested {
             detect_dflash2_meta(&arena, stream)?
         } else {
@@ -400,7 +402,11 @@ impl Qwen35DenseRank {
 
         // 4. Pre-allocate shared StepDeviceStaging, UnifiedLmHead, & VisionBridge
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
-        let graph_max_kv_len = plan.max_context.min(262_144) as i32;
+        let graph_max_kv_len = if model_cfg.is_quokka_pack() {
+            plan.max_context
+        } else {
+            plan.max_context.min(262_144)
+        } as i32;
         let max_logit_rows = max_batch.max(max_verify_tokens).max(1);
 
         let step_io = StepDeviceStaging::alloc(
@@ -477,6 +483,7 @@ impl Qwen35DenseRank {
             let params = MtpAllocParams {
                 tp_size,
                 hidden_size,
+                quantize_mtp_weights: !model_cfg.is_quokka_pack(),
                 mtp_steps,
                 mtp_max_batch,
                 max_batch,
@@ -592,6 +599,12 @@ impl Qwen35DenseRank {
                     ),
                 );
             }
+        } else if resolved.relay.is_some() {
+            accel.spec = AccelDecision::fallback(
+                SpecAccelPolicy::None,
+                "Quokka: native MTP disabled or unavailable",
+            );
+            accel.spec_draft_steps = 0;
         } else if accel.spec.policy == SpecAccelPolicy::DFlash2Parallel
             || accel.spec.policy == SpecAccelPolicy::MtpAutoregressive
         {
@@ -605,7 +618,12 @@ impl Qwen35DenseRank {
         let dflash2_shared = dflash2.as_ref().map(SharedDFlash2Engine::shared);
         let mtp_shared = mtp.as_ref().map(|m| Arc::clone(&m.shared));
         let max_lane_seqs = plan.prefill_lane.max_concurrent_jobs.max(4);
+        let quokka_prefill = quokka::PrefillMode::resolve(resolved.relay.is_some(), tp_size)?;
+        if rank == 0 && resolved.relay.is_some() {
+            tracing::info!(?quokka_prefill, "Quokka TP prefill");
+        }
         let shared = Arc::new(Qwen35Shared {
+            quokka_prefill,
             _arena: arena,
             rank,
             tp_size,
@@ -627,6 +645,7 @@ impl Qwen35DenseRank {
             embed_tokens: resolved.embed_tokens,
             final_norm: resolved.final_norm,
             layers: resolved.layers,
+            relay: resolved.relay,
             cos_sin_cache,
             kv_arena,
             gdn_pool,

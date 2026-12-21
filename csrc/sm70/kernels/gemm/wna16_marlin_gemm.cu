@@ -5,6 +5,11 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "wna16_common.cuh"
+#include <cublasLt.h>
+
+namespace onecat::sm70::dense_detail {
+OnecatStatus quokka_register_prefill(const OnecatGemmWna16Desc*, int, half*, cudaStream_t);
+}
 
 namespace {
 
@@ -318,7 +323,7 @@ struct Wna16RawWord {
 };
 
 template <int Bits, int ZpMode, bool FuseSiluMul, int RowTiles,
-          bool UseGridSplitK>
+          bool UseGridSplitK, bool Group16 = false, bool Direct = false>
 __global__ __launch_bounds__(128, 4)
 void wna16_marlin_hmma884_kernel(
     const half* __restrict__ input, const void* __restrict__ qweight,
@@ -330,6 +335,8 @@ void wna16_marlin_hmma884_kernel(
                 "RowTiles must be 1, 2, or 4");
   static_assert(!(FuseSiluMul && RowTiles == 4),
                 "FuseSiluMul uses RowTiles <= 2 for <= 80 regs");
+  static_assert(!Group16 || (Bits == 8 && ZpMode == kZpFp16 && RowTiles == 1),
+                "Group16 supports W8A16 with FP16 zeros and one row tile");
   constexpr int kWarps = 4;
   constexpr bool kHasZp = (ZpMode != kZpSymmetric);
   using RawW = Wna16RawWord<Bits, ZpMode>;
@@ -443,8 +450,8 @@ void wna16_marlin_hmma884_kernel(
                  static_cast<size_t>(col_in32_u);
     }
 
-    int g = st_begin / stages_per_group;
-    int rem = stages_per_group - (st_begin - g * stages_per_group);
+    int g = 0;
+    int rem = 0;
     const uint32_t zero_u32 = 0u;
     auto load_sc_zp = [&](int grp, int row_n, half2& sc_out, half2& zp_out) {
       const half sc_h =
@@ -460,32 +467,52 @@ void wna16_marlin_hmma884_kernel(
     };
 
     half2 sc_g, zp_g, sc_u, zp_u;
-    load_sc_zp(g, row_n_g, sc_g, zp_g);
-    sc_u = sc_g;
-    zp_u = zp_g;
-    if constexpr (FuseSiluMul) load_sc_zp(g, row_n_u, sc_u, zp_u);
+    if constexpr (!Group16 && !Direct) {
+      g = st_begin / stages_per_group;
+      rem = stages_per_group - (st_begin - g * stages_per_group);
+      load_sc_zp(g, row_n_g, sc_g, zp_g);
+      sc_u = sc_g;
+      zp_u = zp_g;
+      if constexpr (FuseSiluMul) load_sc_zp(g, row_n_u, sc_u, zp_u);
+    }
 
-    load_a_stage(st_begin, 0);
+    static_assert(!Direct || (RowTiles == 1 && !UseGridSplitK));
+    if constexpr (!Direct) load_a_stage(st_begin, 0);
+    const int direct_row = row_base + local_id < m ? row_base + local_id : 0;
+    const auto* direct_a = a_u4 + direct_row * k_chunks + qp;
     WordT qw_g_cur = RawW::load(qweight, qw_idx_g);
     WordT qw_u_cur{};
     if constexpr (FuseSiluMul) qw_u_cur = RawW::load(qweight, qw_idx_u);
-    __syncwarp();
+    if constexpr (!Direct) __syncwarp();
 
     int buf = 0;
+#if defined(LLR_QUOKKA_UNROLL)
+    // В формах Quokka на каждый варп приходится 12, 34 или 40 шагов.
+    // Два соседних этапа независимы до HMMA. Порядок накопления сохраняется.
+    constexpr int unroll_steps = Direct ? 2 : 1;
+#pragma unroll (unroll_steps)
+#endif
     for (int st = st_begin; st < st_end; ++st) {
-      if (rem == 0) {
-        ++g;
-        rem = stages_per_group;
-        load_sc_zp(g, row_n_g, sc_g, zp_g);
-        if constexpr (FuseSiluMul) load_sc_zp(g, row_n_u, sc_u, zp_u);
+      if constexpr (Group16 || Direct) {
+        // Этап из 32 значений K: каждая пара соседних qp читает свою G16.
+        const int group = Group16 ? st * 2 + (qp >> 1) : st;
+        load_sc_zp(group, row_n_g, sc_g, zp_g);
+        if constexpr (FuseSiluMul) load_sc_zp(group, row_n_u, sc_u, zp_u);
+      } else {
+        if (rem == 0) {
+          ++g;
+          rem = stages_per_group;
+          load_sc_zp(g, row_n_g, sc_g, zp_g);
+          if constexpr (FuseSiluMul) load_sc_zp(g, row_n_u, sc_u, zp_u);
+        }
+        --rem;
       }
-      --rem;
 
       const bool has_next = (st + 1 < st_end);
       WordT qw_g_nxt{};
       WordT qw_u_nxt{};
       if (has_next) {
-        load_a_stage(st + 1, buf ^ 1);
+        if constexpr (!Direct) load_a_stage(st + 1, buf ^ 1);
         qw_g_nxt = RawW::load(qweight, qw_idx_g + 128u);
         if constexpr (FuseSiluMul) {
           qw_u_nxt = RawW::load(qweight, qw_idx_u + 128u);
@@ -496,18 +523,18 @@ void wna16_marlin_hmma884_kernel(
       RawW::dequant_to_mma_b(qw_g_cur, sc_g, zp_g, w0, w1, w2, w3);
 
       if constexpr (!FuseSiluMul && RowTiles == 1) {
-        const uint4 a0 = smem.a[warp][buf][local_id][rd_swz];
+        const uint4 a0 = Direct ? __ldg(direct_a + st * 4) : smem.a[warp][buf][local_id][rd_swz];
         acc_g0.mma(a0.x, a0.y, w0, w1);
         acc_g1.mma(a0.z, a0.w, w2, w3);
       } else if constexpr (!FuseSiluMul && RowTiles == 2) {
-        const uint4 a0 = smem.a[warp][buf][local_id][rd_swz];
+        const uint4 a0 = Direct ? __ldg(direct_a + st * 4) : smem.a[warp][buf][local_id][rd_swz];
         const uint4 a1 = smem.a[warp][buf][8 + local_id][rd_swz];
         acc_g0.mma(a0.x, a0.y, w0, w1);
         acc_g1.mma(a1.x, a1.y, w0, w1);
         acc_g0.mma(a0.z, a0.w, w2, w3);
         acc_g1.mma(a1.z, a1.w, w2, w3);
       } else if constexpr (!FuseSiluMul && RowTiles == 4) {
-        const uint4 a0 = smem.a[warp][buf][local_id][rd_swz];
+        const uint4 a0 = Direct ? __ldg(direct_a + st * 4) : smem.a[warp][buf][local_id][rd_swz];
         const uint4 a1 = smem.a[warp][buf][8 + local_id][rd_swz];
         acc_g0.mma(a0.x, a0.y, w0, w1);
         acc_g1.mma(a1.x, a1.y, w0, w1);
@@ -522,14 +549,14 @@ void wna16_marlin_hmma884_kernel(
       } else if constexpr (FuseSiluMul && RowTiles == 1) {
         uint32_t u0, u1, u2, u3;
         RawW::dequant_to_mma_b(qw_u_cur, sc_u, zp_u, u0, u1, u2, u3);
-        const uint4 a0 = smem.a[warp][buf][local_id][rd_swz];
+        const uint4 a0 = Direct ? __ldg(direct_a + st * 4) : smem.a[warp][buf][local_id][rd_swz];
         acc_g0.mma(a0.x, a0.y, w0, w1);
         acc_u0.mma(a0.x, a0.y, u0, u1);
         acc_g0.mma(a0.z, a0.w, w2, w3);
         acc_u0.mma(a0.z, a0.w, u2, u3);
       } else {
         // FuseSiluMul && RowTiles == 2
-        const uint4 a0 = smem.a[warp][buf][local_id][rd_swz];
+        const uint4 a0 = Direct ? __ldg(direct_a + st * 4) : smem.a[warp][buf][local_id][rd_swz];
         const uint4 a1 = smem.a[warp][buf][8 + local_id][rd_swz];
         acc_g0.mma(a0.x, a0.y, w0, w1);
         acc_g1.mma(a1.x, a1.y, w0, w1);
@@ -551,7 +578,7 @@ void wna16_marlin_hmma884_kernel(
           qw_idx_u += 128u;
         }
         buf ^= 1;
-        __syncwarp();
+        if constexpr (!Direct) __syncwarp();
       }
     }
   }
@@ -659,7 +686,8 @@ __global__ __launch_bounds__(256, 4) void wna16_marlin_splitk_reduce_kernel(
   }
 }
 
-template <int Bits, int ZpMode, bool FuseSiluMul, int RowTiles>
+template <int Bits, int ZpMode, bool FuseSiluMul, int RowTiles,
+          bool Group16 = false, bool Direct = false>
 OnecatStatus launch_marlin_hmma_tile(const OnecatGemmWna16Desc* desc,
                                      int n_out, int stages_per_group,
                                      int split_k, float* partials_f32,
@@ -670,13 +698,13 @@ OnecatStatus launch_marlin_hmma_tile(const OnecatGemmWna16Desc* desc,
   auto* out_h = static_cast<half*>(desc->output);
   const dim3 grid(n_out >> 3, ceil_div(desc->m, RowTiles * 8), split_k);
   if (split_k <= 1) {
-    wna16_marlin_hmma884_kernel<Bits, ZpMode, FuseSiluMul, RowTiles, false>
+    wna16_marlin_hmma884_kernel<Bits, ZpMode, FuseSiluMul, RowTiles, false, Group16, Direct>
         <<<grid, 128, 0, cu_stream>>>(in_h, desc->qweight, sc_h, desc->qzeros,
                                       b_h, out_h, nullptr, desc->m, desc->n,
                                       n_out, desc->k, stages_per_group);
     return check_kernel_launch("wna16_marlin_hmma884_kernel");
   }
-  wna16_marlin_hmma884_kernel<Bits, ZpMode, FuseSiluMul, RowTiles, true>
+  wna16_marlin_hmma884_kernel<Bits, ZpMode, FuseSiluMul, RowTiles, true, Group16>
       <<<grid, 128, 0, cu_stream>>>(in_h, desc->qweight, sc_h, desc->qzeros,
                                     b_h, out_h, partials_f32, desc->m, desc->n,
                                     n_out, desc->k, stages_per_group);
@@ -764,16 +792,60 @@ OnecatStatus launch_wna16_marlin_hmma(OnecatSession sess,
   const bool eligible =
       (desc->layout == ONECAT_LAYOUT_AWQ_QPN) && (desc->m >= 2) &&
       (desc->m <= 32) && ((n_out & 31) == 0) && ((desc->k & 31) == 0) &&
-      ((eff_group & 31) == 0) &&
       ((reinterpret_cast<uintptr_t>(desc->input) & 15u) == 0u) &&
       ((reinterpret_cast<uintptr_t>(desc->qweight) & 7u) == 0u);
   if (!eligible) {
     *out_handled = false;
     return ONECAT_OK;
   }
-  *out_handled = true;
   const int zp_mode =
       wna16_zp_mode(desc->has_zero_point, desc->zeros_are_fp16, desc->qzeros);
+#if !defined(LLR_BEZ_QUOKKA_G16)
+  // Формы W8A16 из Quokka A8G16 TP4: QKV(Z), gate/up, out и down.
+  // Даже при fuse_silu_mul здесь N означает полную ширину веса.
+  const bool quokka_shape =
+      (desc->k == 5120 &&
+       (desc->n == 3584 || desc->n == 4096 || desc->n == 8704)) ||
+      (desc->n == 5120 && (desc->k == 1536 || desc->k == 4352));
+#if defined(LLR_QUOKKA_DIRECT)
+  // 1..8 позиций: каждый поток читает свой вектор A через L1,
+  // не меняя состав фрагментов HMMA и порядок сложения.
+  if (quokka_shape && desc->m <= 8 && (!desc->fuse_silu_mul || desc->n==8704)) {
+    *out_handled = true;
+    if (eff_group==32 && desc->bits==4 && zp_mode==kZpFp16) {
+      if (desc->fuse_silu_mul)
+        return launch_marlin_hmma_tile<4,kZpFp16,true,1,false,true>(desc,n_out,1,1,nullptr,cu_stream);
+      return launch_marlin_hmma_tile<4,kZpFp16,false,1,false,true>(desc,n_out,1,1,nullptr,cu_stream);
+    }
+    if (eff_group==32 && desc->bits==8 && zp_mode==kZpSymmetric && !desc->fuse_silu_mul)
+      return launch_marlin_hmma_tile<8,kZpSymmetric,false,1,false,true>(desc,n_out,1,1,nullptr,cu_stream);
+    if (eff_group==16 && desc->bits==8 && zp_mode==kZpFp16) {
+      if (desc->fuse_silu_mul)
+        return launch_marlin_hmma_tile<8,kZpFp16,true,1,true,true>(desc,n_out,1,1,nullptr,cu_stream);
+      return launch_marlin_hmma_tile<8,kZpFp16,false,1,true,true>(desc,n_out,1,1,nullptr,cu_stream);
+    }
+    *out_handled = false;
+  }
+#endif
+  if (eff_group == 16 && desc->m <= 8 && desc->bits == 8 &&
+      zp_mode == kZpFp16 && quokka_shape &&
+      (!desc->fuse_silu_mul || desc->n == 8704)) {
+    *out_handled = true;
+    // У всех этих форм n_out >= 3584, поэтому Grid Split-K не нужен.
+    // Специализация G16 не использует stages_per_group.
+    if (desc->fuse_silu_mul) {
+      return launch_marlin_hmma_tile<8, kZpFp16, true, 1, true>(
+          desc, n_out, 1, 1, nullptr, cu_stream);
+    }
+    return launch_marlin_hmma_tile<8, kZpFp16, false, 1, true>(
+        desc, n_out, 1, 1, nullptr, cu_stream);
+  }
+#endif
+  if ((eff_group & 31) != 0) {
+    *out_handled = false;
+    return ONECAT_OK;
+  }
+  *out_handled = true;
   if (desc->bits == 4) {
     if (zp_mode == kZpSymmetric) {
       return dispatch_marlin_hmma_fuse<4, kZpSymmetric>(sess, desc, eff_group,
@@ -844,6 +916,51 @@ __global__ __launch_bounds__(256, 2) void wna16_silu_mul_slice_kernel(
 // 4. Template Dispatch for Dequant Slice
 // ============================================================================
 
+#if defined(LLR_QUOKKA_NT) || defined(LLR_QUOKKA_NN)
+#include "quokka_layout.cuh"
+#endif
+
+// Группа G16 или G32 на поток, одна загрузка масштаба и нуля.
+// Запись uint4 в FP16 с сохранением округления исходного декванта.
+template<int Bits, int ZpMode, int G>
+__global__ void quokka_dequant_group(const void* __restrict__ qweight,
+    const half* __restrict__ scales, const void* __restrict__ zeros,
+    half* __restrict__ out, int n, int first, int k) {
+  constexpr int chunks = G / 8;
+  constexpr int width = 4 * chunks;
+  constexpr bool zp = (ZpMode != kZpSymmetric);
+  __shared__ uint4 vals[32][width];
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int g = blockIdx.x * 4 + warp;
+  const int row = first + blockIdx.y * 32 + lane;
+  const int offs = (row >> 5) * 32 * (k >> 3) + g * chunks * 32 + lane;
+  const float s = __half2float(__ldg(scales + g * n + row));
+  const float z = load_zp_qpn_f32<Bits, ZpMode>(zeros, row, g, n);
+#pragma unroll
+  for (int j=0; j<chunks; ++j) {
+    half2 h0,h1,h2,h3;
+    if constexpr (Bits==4) {
+      auto q=__ldcs(static_cast<const uint32_t*>(qweight)+offs+j*32);
+      dequant_u4x8_qpn_to_h2<!zp>(q,h0,h1,h2,h3);
+    } else {
+      auto q=__ldcs(static_cast<const uint2*>(qweight)+offs+j*32);
+      dequant_u8x8_to_h2<!zp>(q,h0,h1,h2,h3);
+    }
+    const int sw=(warp*chunks+j)^((lane%8)<< (G==16 ? 0 : 1));
+    vals[lane][sw]=pack_dequant8_f32_to_u4<zp>(h0,h1,h2,h3,s,z);
+  }
+  __syncthreads();
+#pragma unroll
+  for (int j=0;j<chunks;++j) {
+    const int x=threadIdx.x + 128*j;
+    const int r=x/width;
+    const int c=x%width;
+    const int sw=c^((r%8)<< (G==16 ? 0 : 1));
+    reinterpret_cast<uint4*>(out)[(blockIdx.y*32+r)*(k>>3)+blockIdx.x*width+c]=vals[r][sw];
+  }
+}
+
 template <int Bits, int ZpMode>
 OnecatStatus dispatch_dequant_slice_typed(
     const void* qweight, const half* scales, const void* qzeros, half* out_fp16,
@@ -851,6 +968,23 @@ OnecatStatus dispatch_dequant_slice_typed(
     int32_t eff_group, int32_t num_groups, OnecatQuantLayout layout,
     cudaStream_t cu_stream) {
   if (layout == ONECAT_LAYOUT_AWQ_QPN) {
+#if defined(LLR_QUOKKA_GROUP)
+    if (k % 128 == 0 && n_total % 32 == 0 && n_offset % 32 == 0 &&
+        n_count % 32 == 0 && (eff_group==16 || eff_group==32) &&
+        (reinterpret_cast<uintptr_t>(out_fp16)&15u)==0 &&
+        (reinterpret_cast<uintptr_t>(qweight)&7u)==0 &&
+        ((k==5120 && (n_total==3584 || n_total==4096 || n_total==8704)) ||
+         (n_total==5120 && (k==1536 || k==4352)))) {
+       const dim3 grid(k/(4*eff_group),n_count/32);
+       if (eff_group==16)
+         quokka_dequant_group<Bits,ZpMode,16><<<grid,128,0,cu_stream>>>(
+             qweight,scales,qzeros,out_fp16,n_total,n_offset,k);
+       else
+         quokka_dequant_group<Bits,ZpMode,32><<<grid,128,0,cu_stream>>>(
+             qweight,scales,qzeros,out_fp16,n_total,n_offset,k);
+       return check_kernel_launch("quokka_dequant_group");
+    }
+#endif
     const int k_chunks = k >> 3;
     if ((n_offset & 31) == 0 && (eff_group & 7) == 0) {
       const dim3 grid(ceil_div(k_chunks, 4), ceil_div(n_count, 32));
@@ -1034,6 +1168,39 @@ extern "C" OnecatStatus onecat_gemm_wna16(OnecatSession sess,
     return onecat::detail::check_cuda(dev_guard.err, "onecat_gemm_wna16");
   }
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+
+#if defined(LLR_QUOKKA_NT) || defined(LLR_QUOKKA_NN)
+  if (desc->m == 8192) {
+    bool served=false;
+    const auto rc=quokka_layout(sess,desc,cu_stream,served);
+    if (served || rc!=ONECAT_OK) return rc;
+  }
+#endif
+
+#if defined(LLR_QUOKKA_TILE)
+  // Отдельная экспериментальная сборка. Сохраняем FP16 между GEMM и SiLU.
+  const bool form = (desc->k == 5120 && (desc->n == 3584 || desc->n == 4096 || desc->n == 8704)) ||
+                    (desc->n == 5120 && (desc->k == 1536 || desc->k == 4352));
+  const int z = wna16_zp_mode(desc->has_zero_point,desc->zeros_are_fp16,desc->qzeros);
+  const bool fmt = (z==kZpFp16 && ((desc->bits==8 && eff_group==16) ||
+                    (desc->bits==4 && eff_group==32))) ||
+                    (z==kZpSymmetric && desc->bits==8 && eff_group==32);
+  const bool sw = desc->fuse_silu_mul;
+  auto* dst = static_cast<half*>(sw ? desc->workspace : desc->output);
+  const size_t need=static_cast<size_t>(desc->m)*desc->n*sizeof(half);
+  if (form && fmt && desc->layout==ONECAT_LAYOUT_AWQ_QPN && desc->m>=512 &&
+      desc->m<=16384 && desc->m%64==0 && !desc->bias && dst &&
+      (!sw || (desc->n==8704 && desc->workspace_bytes>=need)) &&
+      ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(desc->input)) & 15u)==0 &&
+      (reinterpret_cast<uintptr_t>(desc->qweight) & 7u)==0) {
+      auto rc=onecat::sm70::dense_detail::quokka_register_prefill(desc,eff_group,dst,cu_stream);
+      if (rc!=ONECAT_OK || !sw) return rc;
+      const int width=desc->n/2;
+      wna16_silu_mul_slice_kernel<<<(desc->m*width+255)/256,256,0,cu_stream>>>(
+          dst,nullptr,static_cast<half*>(desc->output),desc->m,width,0,width);
+      return check_kernel_launch("quokka_silu");
+  }
+#endif
 
   // Small-Batch Register-Dequant Volta HMMA.884 Marlin fast path:
   // - 2 <= M <= 16: Marlin HMMA (267 GB/s, zero FP16 weight staging).

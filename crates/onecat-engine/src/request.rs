@@ -65,6 +65,7 @@ pub trait TokenMaskProvider: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct SamplingParams {
+    pub защита: Option<crate::scheduler::защита::Профиль>,
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: i32,
@@ -88,6 +89,7 @@ pub struct SamplingParams {
 impl Default for SamplingParams {
     fn default() -> Self {
         Self {
+            защита: None,
             temperature: 0.0,
             top_p: 1.0,
             top_k: -1,
@@ -173,6 +175,7 @@ impl CancellationToken {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinishReason {
+    Repetition,
     Stop,
     Length,
     Cancelled,
@@ -185,6 +188,7 @@ impl FinishReason {
         match self {
             Self::Stop => "stop",
             Self::Length => "length",
+            Self::Repetition => "repetition",
             Self::Cancelled => "stop",
             Self::CapacityExceeded | Self::InternalError => "error",
         }
