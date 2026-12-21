@@ -46,6 +46,65 @@ pub(super) fn resolve_quokka_relay<'a>(
     }))
 }
 
+// Режим выбирается один раз при загрузке, до захвата CUDA Graph.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PrefillMode {
+    Base,
+    Relay,
+    Suffix,
+    All,
+}
+
+impl PrefillMode {
+    pub(super) fn resolve(enabled: bool, tp: usize) -> Result<Self> {
+        if !enabled || tp != 4 {
+            return Ok(Self::Base);
+        }
+        match std::env::var("LLR_QUOKKA_PREFILL").as_deref() {
+            Err(_) | Ok("base") => Ok(Self::Base),
+            Ok("relay") => Ok(Self::Relay),
+            Ok("suffix") => Ok(Self::Suffix),
+            Ok("all") => Ok(Self::All),
+            _ => anyhow::bail!("unknown LLR_QUOKKA_PREFILL"),
+        }
+    }
+
+    pub(super) fn partition(
+        self,
+        tokens: i32,
+        width: i32,
+        sequences: i32,
+        tp: usize,
+        q_len: i32,
+        p2p: bool,
+    ) -> Self {
+        if tokens <= 256
+            || tokens % 4 != 0
+            || tp != 4
+            || width != 5120
+            || sequences != 1
+            || tokens != q_len
+            || !p2p
+        {
+            return Self::Base;
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn quokka_partition_controls() {
+    let v = PrefillMode::All;
+    for n in [2048, 3392, 5120] {
+        assert_eq!(v.partition(n, 5120, 1, 4, n, true), v);
+        assert_eq!(v.partition(n, 5120, 1, 4, n, false), PrefillMode::Base);
+    }
+    for n in [1, 3, 8, 256, 257, 3391] {
+        assert_eq!(v.partition(n, 5120, 1, 4, n, true), PrefillMode::Base);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,7 +157,12 @@ mod tests {
         for key in ["relay.weight", "relay.bias"] {
             let mut tensors = tensors();
             tensors.remove(key);
-            assert!(resolve(true, &tensors).unwrap_err().to_string().contains(key));
+            assert!(
+                resolve(true, &tensors)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(key)
+            );
         }
     }
 
@@ -120,10 +184,22 @@ mod tests {
             wrong_layout.layout = OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW;
             let mut null_ptr = original_tensor.clone();
             null_ptr.offset = 0;
-            for invalid in [wrong_shape, wrong_dtype, wrong_size, sharded, wrong_layout, null_ptr] {
+            for invalid in [
+                wrong_shape,
+                wrong_dtype,
+                wrong_size,
+                sharded,
+                wrong_layout,
+                null_ptr,
+            ] {
                 let mut tensors = original.clone();
                 tensors.insert(key.into(), invalid);
-                assert!(resolve(true, &tensors).unwrap_err().to_string().contains(key));
+                assert!(
+                    resolve(true, &tensors)
+                        .unwrap_err()
+                        .to_string()
+                        .contains(key)
+                );
             }
         }
     }

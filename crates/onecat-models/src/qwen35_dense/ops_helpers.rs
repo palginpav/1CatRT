@@ -87,6 +87,24 @@ impl Qwen35ExecView<'_> {
         let sc = self.scratch;
         if sh.tp_size > 1 {
             let comm_ref = require_comm(comm, "Qwen35 all_reduce_add_rms_norm_target")?;
+            if sh.relay.is_some() && allow_prefill_sp && num_tokens > 256 {
+                // На ошибке останавливаем весь шаг. Смешивать два формата остатка нельзя.
+                ops_comm::prefill_push_rs_rms_norm_ag_fp16(
+                    comm_ref,
+                    &OnecatCommRmsNormDesc {
+                        hidden_inout: sc.d_hidden.as_mut_ptr(),
+                        residual_inout: sc.d_residual.as_mut_ptr(),
+                        norm_weight: norm_weight.as_ptr(),
+                        num_tokens,
+                        hidden_size: sh.hidden_size,
+                        eps: sh.rms_eps,
+                        gemma_style: sh.gemma_rms_norm,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
+                return Ok(false);
+            }
             if did_direct_push || (want_k16 && num_tokens <= 40) {
                 // Only request K16 twin write alongside DirectPush (`recv_only=true`) for
                 // M=9..40 (M<=8 is faster reading contiguous row-major `a_fp16` in L1; M>40

@@ -306,6 +306,7 @@ pub(super) struct Qwen35Shared {
     pub(super) final_norm: DevicePtr,
     pub(super) layers: Vec<DecoderLayerWeights>,
     pub(super) relay: Option<QuokkaRelayWeights>,
+    pub(super) quokka_prefill: super::quokka::PrefillMode,
 
     // Shared runtime tables & disjoint-slot KV/GDN arenas
     pub(super) cos_sin_cache: DeviceBuffer,
@@ -425,7 +426,28 @@ impl Qwen35Scratch {
         } else {
             96 * 1024 * 1024
         };
+        // Дополнительное место под транспонированный вход NT только у
+        // исследуемого профиля TP4 Quokka с объединённой проекцией MLP.
+        let nt_bytes = if !is_lane
+            && layers.len() == 96
+            && hidden_size == 5120
+            && inter_local == 4352
+            && max_t == 8192
+            && layers.iter().all(|l| {
+                matches!(
+                    &l.mlp,
+                    DenseMlpWeights::FusedGateUp {
+                        gate_up_proj: LinearWeight::Wna16 { .. },
+                        ..
+                    }
+                )
+            }) {
+            largest_weight_fp16 + fused_gu_extra + max_t * 5120 * 2
+        } else {
+            0
+        };
         let workspace_bytes = prefill_fused_gu_ws
+            .max(nt_bytes)
             .max(gdn_wy_ws_bytes)
             .max(fp8_prepack_ws)
             .saturating_add(4 * 1024 * 1024)

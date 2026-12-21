@@ -397,7 +397,26 @@ __global__ __launch_bounds__(320, 2) void p2p_prefill_push_rs_rms_norm_ag_h5120_
           const uint4 v1 = ld_global_cv_v4_u32(in1 + lrow_u4 + c);
           const uint4 v2 = ld_global_cv_v4_u32(in2 + lrow_u4 + c);
           const uint4 v3 = ld_global_cv_v4_u32(in3 + lrow_u4 + c);
+#if defined(LLR_QUOKKA_SP_ORDER)
+          // При длинном префилле эталонный AR суммирует 0,1,2,3 с округлением
+          // в half перед добавлением residual. v0..3 заданы относительно self.
+          auto rank_order = [&](uint4 A, uint4 B, uint4 C, uint4 D) {
+            unpack_u4_to_f8(A, a0,a1,a2,a3,a4,a5,a6,a7);
+            add_u4_to_f8(B, a0,a1,a2,a3,a4,a5,a6,a7);
+            add_u4_to_f8(C, a0,a1,a2,a3,a4,a5,a6,a7);
+            add_u4_to_f8(D, a0,a1,a2,a3,a4,a5,a6,a7);
+          };
+          switch (self) {
+            case 0: rank_order(v0,v1,v2,v3); break;
+            case 1: rank_order(v3,v0,v1,v2); break;
+            case 2: rank_order(v2,v3,v0,v1); break;
+            default: rank_order(v1,v2,v3,v0); break;
+          }
+          const uint4 ar = pack_f8_to_u4(a0,a1,a2,a3,a4,a5,a6,a7);
+          unpack_u4_to_f8(ar,a0,a1,a2,a3,a4,a5,a6,a7);
+#else
           reduce4_sym_fp16_u4(v0, v1, v2, v3, a0, a1, a2, a3, a4, a5, a6, a7);
+#endif
         }
         if (res_v != nullptr) {
           add_u4_to_f8(vr, a0, a1, a2, a3, a4, a5, a6, a7);
@@ -411,9 +430,48 @@ __global__ __launch_bounds__(320, 2) void p2p_prefill_push_rs_rms_norm_ag_h5120_
 
       const uint4 reg_x0 = reduce_vec(tid);
       const uint4 reg_x1 = reduce_vec(tid + kT);
+#if defined(LLR_QUOKKA_SP_ORDER)
+      // Имитируем развёртку 512 потоков при физических 320. Последние 128
+      // элементов принадлежат первым 128 логическим потокам.
+      float total_sum_sq;
+      if constexpr (WORLD_SIZE == 4) {
+        __shared__ float tail[128];
+        __shared__ float sums[16];
+        const float u = sum_sq_u4(reg_x1);
+        if (tid >= 192) tail[tid-192] = u;
+        __syncthreads();
+        float v = sum_sq_u4(reg_x0);
+        if (tid < 128) v += tail[tid];
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        float other = u;
+#pragma unroll
+        for (int d=16; d>0; d>>=1) {
+          v += __shfl_down_sync(0xffffffffu, v, d);
+          if (warp < 6) other += __shfl_down_sync(0xffffffffu, other, d);
+        }
+        if (!lane) {
+          sums[warp] = v;
+          if (warp < 6) sums[10+warp] = other;
+        }
+        __syncthreads();
+        if (!warp) {
+          float tmp = lane < 16 ? sums[lane] : 0.f;
+#pragma unroll
+          for (int d=16; d>0; d>>=1) tmp += __shfl_down_sync(0xffffffffu,tmp,d);
+          if (!lane) sums[0]=tmp;
+        }
+        __syncthreads();
+        total_sum_sq=sums[0];
+        __syncthreads();
+      } else {
+        total_sum_sq=block_reduce_sum(sum_sq_u4(reg_x0)+sum_sq_u4(reg_x1));
+      }
+#else
       const float sum_sq = sum_sq_u4(reg_x0) + sum_sq_u4(reg_x1);
 
       const float total_sum_sq = block_reduce_sum(sum_sq);
+#endif
       const float inv_rms = rsqrtf(total_sum_sq / 5120.0f + eps);
 
       const uint4 norm0 = norm_scale_u4(reg_x0, reg_w0, inv_rms, weight_bias);

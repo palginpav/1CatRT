@@ -618,7 +618,12 @@ impl Qwen35DenseRank {
         let dflash2_shared = dflash2.as_ref().map(SharedDFlash2Engine::shared);
         let mtp_shared = mtp.as_ref().map(|m| Arc::clone(&m.shared));
         let max_lane_seqs = plan.prefill_lane.max_concurrent_jobs.max(4);
+        let quokka_prefill = quokka::PrefillMode::resolve(resolved.relay.is_some(), tp_size)?;
+        if rank == 0 && resolved.relay.is_some() {
+            tracing::info!(?quokka_prefill, "Quokka TP prefill");
+        }
         let shared = Arc::new(Qwen35Shared {
+            quokka_prefill,
             _arena: arena,
             rank,
             tp_size,

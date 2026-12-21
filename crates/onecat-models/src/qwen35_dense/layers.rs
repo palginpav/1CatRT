@@ -250,13 +250,23 @@ impl Qwen35ExecView<'_> {
             && num_seqs <= sh.gdn_pool.rbuf_nmax() as i32
             && num_tokens <= (sh.gdn_pool.rbuf_nmax() as i32) * 8;
         let mut hidden_k16_valid = false;
-        // SP оставляет в residual только строки своего rank. Для Relay нужен полный
-        // residual на каждой карте, включая все предыдущие обновления, поэтому SP
-        // запрещён для Quokka на обоих стыках всех слоёв.
-        let allow_prefill_sp = sh.relay.is_none();
+        use super::quokka::PrefillMode;
+        // Выбор для целого шага, без перехода с частичного остатка на обычный AR.
+        let mode = sh.quokka_prefill.partition(
+            num_tokens,
+            sh.hidden_size,
+            num_seqs,
+            sh.tp_size,
+            max_q_len,
+            sh.quokka_prefill != PrefillMode::Base
+                && num_tokens > 256
+                && comm.and_then(DirectPushMailbox::query).is_some(),
+        );
 
-        // 3. Execute all hybrid decoder layers
         for i in 0..num_layers {
+            let allow_prefill_sp = sh.relay.is_none()
+                || mode == PrefillMode::All
+                || (mode == PrefillMode::Suffix && sh.relay.is_some_and(|r| i > r.after_layer));
             if pacer.before_layer(i)? {
                 return Ok(false);
             }
@@ -517,20 +527,33 @@ impl Qwen35ExecView<'_> {
                     num_tokens,
                     did_mlp_dp,
                     false,
-                    false,
+                    allow_prefill_sp,
                     stream,
                 )?;
-                // Полный выход блока после TP-суммы и residual add. Relay использует
-                // hidden как временный буфер и заменяет residual для всех позиций.
+                let split = matches!(mode, PrefillMode::Relay | PrefillMode::All);
+                let local_rows = if split { num_tokens / 4 } else { num_tokens };
+                let count = local_rows as usize * sh.hidden_size as usize;
+                let offset = if split { sh.rank * count * 2 } else { 0 };
                 ops_tensor::quokka_relay_fp16(
-                    DeviceMutPtr::from_buf(&sc.d_residual),
-                    DeviceMutPtr::from_buf(&sc.d_hidden),
+                    DeviceMutPtr::from_buf_offset(&sc.d_residual, offset),
+                    DeviceMutPtr::from_buf_offset(&sc.d_hidden, offset),
                     relay.weight,
                     relay.bias,
-                    num_tokens,
+                    local_rows,
                     sh.hidden_size,
                     stream,
                 )?;
+                if split {
+                    // In-place AllGather: send_buf совпадает с собственной полосой recv_buf.
+                    onecat_ops::comm::all_gather(
+                        crate::blocks::require_comm(comm, "Quokka Relay")?,
+                        DevicePtr::from_buf_offset(&sc.d_residual, offset),
+                        DeviceMutPtr::from_buf(&sc.d_residual),
+                        count,
+                        onecat_ops::OnecatDtype::ONECAT_DTYPE_FP16,
+                        stream,
+                    )?;
+                }
                 ops_norm::rms_norm_fp16(
                     &OnecatRmsNormDesc {
                         input: sc.d_residual.as_ptr(),
@@ -545,7 +568,8 @@ impl Qwen35ExecView<'_> {
                     stream,
                 )?;
                 hidden_k16_valid = false;
-            } else if let (Some(df_sh), Some(aux_taps)) = (sh.dflash2_shared.as_deref(), self.df_aux_taps)
+            } else if let (Some(df_sh), Some(aux_taps)) =
+                (sh.dflash2_shared.as_deref(), self.df_aux_taps)
             {
                 let (k16, used_prefill_sp) = self.ar_norm_target_with_sp_flag(
                     comm,
