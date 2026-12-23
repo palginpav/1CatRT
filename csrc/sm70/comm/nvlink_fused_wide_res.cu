@@ -214,7 +214,7 @@ __launch_bounds__(384, 1) void p2p_prefill_push_rs_wide_res_rmsnorm_ag_kernel(
                             ? (total_tpr - base_lrow)
                             : max_tpr_chunk;
     const size_t shard_u4 =
-        static_cast<size_t>(cur_tpr) * static_cast<size_t>(vec_h);
+        static_cast<size_t>(max_tpr_chunk) * static_cast<size_t>(vec_h);
     const size_t out_half_u4 =
         static_cast<size_t>(WORLD_SIZE - 1) * shard_u4;
 

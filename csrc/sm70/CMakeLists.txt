@@ -132,6 +132,7 @@ function(onecat_add_test_if_exists target_name base_relpath)
 endfunction()
 
 onecat_add_test_if_exists(test_abi_layout "tests/test_abi_layout")
+onecat_add_test_if_exists(test_pinned_prefault "tests/test_pinned_prefault")
 onecat_add_test_if_exists(test_runtime_comm "tests/test_runtime_comm")
 onecat_add_test_if_exists(test_launch_validation "tests/test_launch_validation")
 onecat_add_test_if_exists(test_gemm_moe_norm "tests/test_gemm_moe_norm")
@@ -160,6 +161,7 @@ if(TEST test_comm_allgather_stress)
   set_tests_properties(test_comm_allgather_stress PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 onecat_add_test_if_exists(test_fp16_gemm_accuracy "tests/test_fp16_gemm_accuracy")
+onecat_add_test_if_exists(test_fp8_block_prefill_accuracy "tests/test_fp8_block_prefill_accuracy")
 
 # Benchmark (not a CTest): local Top-K of FP16 logit rows, time per launch and exactness.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_local_topk.cu")

@@ -487,7 +487,11 @@ impl ContinuousScheduler {
                 repeats,
                 "degenerate verbatim repetition loop detected; stopping sequence cleanly"
             );
-            Some(FinishReason::Length)
+            Some(if seq.req.sampling.пометить_повтор {
+                FinishReason::Repetition
+            } else {
+                FinishReason::Length
+            })
         } else {
             None
         };

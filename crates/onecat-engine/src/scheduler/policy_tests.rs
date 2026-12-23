@@ -595,3 +595,58 @@ fn scheduler_telemetry_tracks_phase_shares_itl_and_preemptions() {
 #[cfg(test)]
 #[path = "защита_v8_tests.rs"]
 mod защита_v8;
+
+#[test]
+fn mistral_loop_is_not_a_token_limit() {
+    use crate::FinishReason;
+
+    fn поток(пометить: bool, лимит: usize) -> ActiveSequence {
+        let mut seq = make_seq(8, 10, 0, Instant::now());
+        seq.req.sampling.пометить_повтор = пометить;
+        seq.req.sampling.max_tokens = лимит;
+        seq
+    }
+
+    fn прогнать(
+        seq: &mut ActiveSequence,
+        ids: &[i32],
+        окно: usize,
+    ) -> Option<FinishReason> {
+        ids.iter().find_map(|&id| {
+            ContinuousScheduler::stage_token_for_seq(seq, id, None, &[248046], окно).finish_reason
+        })
+    }
+
+    let цикл: Vec<i32> = (0..640).map(|i| 100 + i % 3).collect();
+    let mut обычный = поток(false, 4096);
+    let mut чат = поток(true, 4096);
+    assert_eq!(
+        прогнать(&mut обычный, &цикл, 4096),
+        Some(FinishReason::Length)
+    );
+    assert_eq!(
+        прогнать(&mut чат, &цикл, 4096),
+        Some(FinishReason::Repetition)
+    );
+    assert_eq!(чат.generated_tokens, обычный.generated_tokens);
+
+    // Настоящий лимит имеет приоритет даже на токене обнаружения цикла.
+    let граница = чат.generated_tokens.len();
+    assert_eq!(
+        прогнать(&mut поток(true, граница), &цикл, 4096),
+        Some(FinishReason::Length)
+    );
+    let mut короткий = поток(true, 4096);
+    let окно = короткий.all_tokens.len() + граница;
+    assert_eq!(
+        прогнать(&mut короткий, &цикл, окно),
+        Some(FinishReason::Length)
+    );
+    let mut ответ = поток(true, 4096);
+    let текст: Vec<i32> = (0..1024).collect();
+    assert_eq!(прогнать(&mut ответ, &текст, 4096), None);
+    assert_eq!(
+        прогнать(&mut ответ, &[248046], 4096),
+        Some(FinishReason::Stop)
+    );
+}

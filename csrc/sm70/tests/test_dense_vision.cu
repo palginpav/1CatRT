@@ -535,6 +535,117 @@ int main() {
       CHECK(std::abs(__half2float(sp_res2[i]) - __half2float(fb_res2[i])) <=
             2e-3f);
     }
+    // 6b. Multi-chunk TP4 back-to-back stress (num_tokens=29742, H=5376, 15 chunks)
+    {
+      constexpr int kBigRows = 29742, kBigW = 5376, kIters = 10;
+      std::vector<half> big_res(kBigRows * kBigW), big_hid(kBigRows * kBigW);
+      std::vector<half> big_gate(12 * kBigW), big_gam(kBigW),
+          big_mod(12 * kBigW);
+      for (int i = 0; i < kBigRows * kBigW; ++i) {
+        big_res[i] = __float2half_rn(0.25f * det_val((i % 997) + 1));
+        big_hid[i] = __float2half_rn(0.05f * det_val((i % 991) + 7));
+      }
+      for (int i = 0; i < 12 * kBigW; ++i) {
+        big_gate[i] = __float2half_rn(0.2f);
+        big_mod[i] = __float2half_rn(0.05f * det_val(i % 251));
+      }
+      for (int i = 0; i < kBigW; ++i) big_gam[i] = __float2half_rn(1.0f);
+
+      auto run_big = [&](bool sp_mode, std::vector<half>& out_r) {
+        std::vector<half*> dr(W), dh(W), dg(W), dgam(W), dm(W);
+        for (int r = 0; r < W; ++r) {
+          cudaSetDevice(r);
+          if (cudaMalloc(&dr[r], size_t(kBigRows) * kBigW * 2) != cudaSuccess ||
+              cudaMalloc(&dh[r], size_t(kBigRows) * kBigW * 2) != cudaSuccess ||
+              cudaMalloc(&dg[r], big_gate.size() * 2) != cudaSuccess ||
+              cudaMalloc(&dgam[r], big_gam.size() * 2) != cudaSuccess ||
+              cudaMalloc(&dm[r], big_mod.size() * 2) != cudaSuccess) {
+            std::abort();
+          }
+          cudaMemcpy(dr[r], big_res.data(), size_t(kBigRows) * kBigW * 2,
+                     cudaMemcpyHostToDevice);
+          cudaMemcpy(dh[r], big_hid.data(), size_t(kBigRows) * kBigW * 2,
+                     cudaMemcpyHostToDevice);
+          cudaMemcpy(dg[r], big_gate.data(), big_gate.size() * 2,
+                     cudaMemcpyHostToDevice);
+          cudaMemcpy(dgam[r], big_gam.data(), big_gam.size() * 2,
+                     cudaMemcpyHostToDevice);
+          cudaMemcpy(dm[r], big_mod.data(), big_mod.size() * 2,
+                     cudaMemcpyHostToDevice);
+        }
+        std::vector<std::thread> ths;
+        for (int r = 0; r < W; ++r) {
+          ths.emplace_back([&, r]() {
+            cudaSetDevice(r);
+            auto st_cu = onecat_session_compute_stream(sessions[r]);
+            for (int it = 0; it < kIters; ++it) {
+              bool last = (it == kIters - 1);
+              OnecatCommSegmentRmsDesc d{};
+              d.hidden_inout = dh[r];
+              d.residual_inout = dr[r];
+              d.gate = dg[r];
+              d.norm_weight = last ? nullptr : dgam[r];
+              d.modulation = last ? nullptr : dm[r];
+              d.num_tokens = kBigRows;
+              d.hidden_size = kBigW;
+              d.prefix = 36;
+              d.eps = 1e-5f;
+              d.sp_residual = sp_mode;
+              if (onecat_comm_all_reduce_segment_rms_fp16(comms[r], &d,
+                                                          st_cu) != ONECAT_OK)
+                std::abort();
+            }
+            onecat_stream_sync(st_cu);
+          });
+        }
+        for (auto& t : ths) t.join();
+        out_r.resize(size_t(kBigRows) * kBigW);
+        cudaSetDevice(W - 1);
+        cudaMemcpy(out_r.data(), dr[W - 1], size_t(kBigRows) * kBigW * 2,
+                   cudaMemcpyDeviceToHost);
+        for (int r = 0; r < W; ++r) {
+          cudaSetDevice(r);
+          cudaFree(dr[r]);
+          cudaFree(dh[r]);
+          cudaFree(dg[r]);
+          cudaFree(dgam[r]);
+          cudaFree(dm[r]);
+        }
+      };
+
+      std::vector<half> big_sp, big_fb;
+      run_big(true, big_sp);
+      run_big(false, big_fb);
+      int bad_rows = 0;
+      float max_diff = 0.0f;
+      int first_bad = -1;
+      for (int row = 0; row < kBigRows; ++row) {
+        float row_diff = 0.0f;
+        int bad_c = -1;
+        for (int c = 0; c < kBigW; ++c) {
+          float df = std::abs(__half2float(big_sp[size_t(row) * kBigW + c]) -
+                              __half2float(big_fb[size_t(row) * kBigW + c]));
+          if (df > row_diff) {
+            row_diff = df;
+            bad_c = c;
+          }
+        }
+        if (row_diff > max_diff) max_diff = row_diff;
+        if (row_diff > 1e-2f) {
+          if (first_bad < 0) first_bad = row;
+          if (bad_rows < 12) {
+            std::printf("  bad row=%d (rank=%d lrow=%d) c=%d sp=%.4f fb=%.4f\n",
+                        row, row / 7436, row % 7436, bad_c,
+                        __half2float(big_sp[size_t(row) * kBigW + bad_c]),
+                        __half2float(big_fb[size_t(row) * kBigW + bad_c]));
+          }
+          ++bad_rows;
+        }
+      }
+      std::printf("[INFO] Test 6b (M=%d H=%d W=%d): bad_rows=%d first_bad=%d max_diff=%.5f\n",
+                  kBigRows, kBigW, W, bad_rows, first_bad, max_diff);
+      CHECK(bad_rows == 0);
+    }
     for (int r = 0; r < W; ++r) {
       onecat_comm_destroy(comms[r]);
       onecat_session_destroy(sessions[r]);
