@@ -625,6 +625,34 @@ impl Mistral5Rank {
         let row_b = (self.shared.ctx.hidden_size as usize) * 2;
         ops_spec::mtp_prep_round(&self.prep_round_desc(mtp, &ctrl, eff_b, k), stream)?;
 
+        // M9. Для жадной генерации первый токен вычисляем здесь, из того
+        // же сохранённого состояния. Стохастический путь строит собственный q.
+        self.run_mtp_lm_head_argmax(
+            sess,
+            comm,
+            DevicePtr::from_buf(&mtp.d_draft_h_in),
+            eff_b as i32,
+            ctrl.d_next_tok,
+            stream,
+        )?;
+        let adv = OnecatMtpAdvanceDesc {
+            meta: DevicePtr::from_buf(&mtp.d_round_meta).as_typed_ptr::<i32>(),
+            mtp_d_draft_next_tok: ctrl.d_next_tok.as_const().as_typed_ptr::<i32>(),
+            mtp_d_token_ids: DeviceMutPtr::from_buf(&mtp.d_draft_tokens_in)
+                .as_typed_mut_ptr::<i32>(),
+            d_token_ids: DeviceMutPtr::from_buf(&self.step_io.d_token_ids)
+                .as_typed_mut_ptr::<i32>(),
+            mtp_d_draft_out: DeviceMutPtr::from_buf(&mtp.d_round_out).as_typed_mut_ptr::<i32>(),
+            mtp_d_positions: ctrl.d_pos.as_typed_mut_ptr::<i32>(),
+            mtp_d_slot_mapping: ctrl.d_slot.as_typed_mut_ptr::<i32>(),
+            mtp_d_seq_lens: ctrl.d_seq_lens.as_typed_mut_ptr::<i32>(),
+            actual_b: eff_b as i32,
+            eff_b: eff_b as i32,
+            k: k as i32,
+            step_s: 0,
+        };
+        ops_spec::mtp_advance_draft(&adv, stream)?;
+
         for step in 1..k {
             let max_kv = if fixed_max_kv {
                 base_max_kv_len

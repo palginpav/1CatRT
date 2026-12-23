@@ -45,6 +45,9 @@ pub const MTP_DRAFT_GRAPH_BASE: u64 = 0x10000;
 pub const MTP_VERIFY_GRAPH_BASE: u64 = 0x20000;
 pub const MTP_SYNC_GRAPH_BASE: u64 = 0x30000;
 
+/// Разделитель коротких и обычных графов внутри диапазона каждой фазы.
+pub const SHORT_VERIFY_OFFSET: u64 = 0x8000;
+
 /// Two-dimensional CUDA Graph cache key for `(bucket_size, k)` speculative tiers.
 /// Keeps `base + bucket_size` for `k == max_k` and separates secondary tiers `k < max_k`
 /// inside each phase's `0x10000`-key range (`k <= 7`, `bucket_size <= 255`).
@@ -233,6 +236,10 @@ pub trait ModelRunner: Send {
     /// Selects the active draft width `k` for subsequent `prepare_mtp_*_capture` and
     /// `forward_mtp_*_prepared` calls during multi-tier CUDA Graph warmup.
     fn set_mtp_capture_width(&mut self, _k: usize) {}
+    /// Selects the short-context capture for runners that support it.
+    fn set_short_verify(&mut self, _on: bool) -> bool {
+        false
+    }
 
     fn prepare_mtp_draft_capture(
         &mut self,

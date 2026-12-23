@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
 // 1Cat-vLLM 2.3.0 — Mistral 5 (NemoChonk) runtime scratch, GDP pool, DCP-DSA KV & MTP3 allocator.
-// Pure safe Rust (zero unsafe, zero production unwrap/expect).
 
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
@@ -466,6 +465,7 @@ fn alloc_mtp_state(
         steps,
         max_batch: mb,
         capture_k: steps,
+        capture_short: false,
         d_hidden_slots: z(slots * h * 2)?,
         d_draft0_tokens: z(slots * 4)?,
         d_eh_cat: b(mt * 2 * h * 2)?,

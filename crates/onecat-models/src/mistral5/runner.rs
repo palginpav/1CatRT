@@ -319,6 +319,17 @@ impl ModelRunner for Mistral5Rank {
         crate::blocks::dflash2::discrete_spec_capture_widths(self.mtp_steps())
     }
 
+    fn set_short_verify(&mut self, on: bool) -> bool {
+        if !self.shared.short_graph {
+            return false;
+        }
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.capture_short = on;
+            return true;
+        }
+        false
+    }
+
     fn set_mtp_capture_width(&mut self, k: usize) {
         if let Some(ref mut mtp) = self.mtp {
             mtp.capture_k = k.clamp(1, mtp.steps.max(1));
@@ -719,6 +730,12 @@ impl ModelRunner for Mistral5Rank {
                 && min_live >= max_q4_tot.saturating_add(max_floor);
             self.lm_head
                 .init_qpn8_qpn4_heads(sess, enable_qpn4, stream)?;
+            if self.shared.short_graph && self.shared.ctx.rank == 0 {
+                tracing::info!(
+                    qpn4 = self.lm_head.qpn4_draft().is_some(),
+                    "M15 proposal weights ready"
+                );
+            }
             ops_mem::stream_sync(stream)?;
         }
 

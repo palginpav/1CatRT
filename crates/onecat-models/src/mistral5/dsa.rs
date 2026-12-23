@@ -748,7 +748,7 @@ impl Mistral5ExecView<'_> {
             num_tokens: args.num_tokens,
             max_q_len: args.max_q_len,
             top_k: sh.dsa_topk,
-            topk_stride: if dense_causal { -1 } else { sh.dsa_topk },
+            topk_stride: super::шаг_индекса(sh, args, dense_causal, dcp, ws_bytes),
             max_blocks_per_seq: args.max_blocks_per_seq,
             num_q_heads: local_q_heads,
             num_kv_heads: 1,

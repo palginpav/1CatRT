@@ -58,7 +58,7 @@ void fp16_m_wide_packed_kernel(
   const size_t w_step = static_cast<size_t>(Tile) * 16u;
   const half* w_ptr =
       weight +
-      ((static_cast<size_t>(blockIdx.x) * groups + begin) * Tile + slot) * 16;
+      ((static_cast<size_t>(blockIdx.x) * groups + begin) * Tile * 2 + slot) * 8;
 
   float acc[RowGroups][8];
 #pragma unroll
@@ -99,7 +99,7 @@ void fp16_m_wide_packed_kernel(
 #pragma unroll 1
   for (int i = 0; i < count; ++i) {
     const uint4 w0 = __ldcs(reinterpret_cast<const uint4*>(w_ptr));
-    const uint4 w1 = __ldcs(reinterpret_cast<const uint4*>(w_ptr + 8));
+    const uint4 w1 = __ldcs(reinterpret_cast<const uint4*>(w_ptr + Tile * 8));
     w_ptr += w_step;
     const int g_k = begin + i;
 

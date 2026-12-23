@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2025-2026 1CatAI and contributors
-// 1Cat-vLLM 2.3.0 — Lossless Leviathan Stochastic Draft Sampling (INT8-QPN8 Top-32)
+// 1Cat-vLLM 2.3.0 — Lossless Leviathan Stochastic Draft Sampling (QPN8 or QPN4 with FP16 shortlist scoring)
 // for Mistral 5 (NemoChonk) Built-in MTP3.
 //
 // Theorem 1 (Leviathan et al. 2023): drawing `d_s ~ q_s` from ANY discrete proposal `q_s`
-// (here exact normalized Top-32 QPN8 draft logits filtered with the request's T/min_p/top_k/top_p)
+// (here exact normalized Top-32 draft logits filtered with the request's T/min_p/top_k/top_p)
 // and verifying with `accept w.p. min(1, p(d)/q(d))`, residual `norm(max(0, p - q))` preserves
 // the EXACT target output distribution `p` with 0.000000 shift while lifting sampling acceptance.
 // Pure safe Rust (zero unsafe, zero production unwrap/expect).
@@ -217,7 +217,7 @@ pub(super) fn merge_filter_sample_draft_row(
 }
 
 impl Mistral5Rank {
-    /// Checks whether INT8-QPN8 Top-32 stochastic drafting can run on this rank.
+    /// Checks whether QPN8 or QPN4 with FP16 shortlist scoring stochastic drafting can run on this rank.
     #[inline]
     pub(super) fn can_run_stochastic_qpn8_draft(&self, actual_b: usize) -> bool {
         let Some(pw8) = self.lm_head.qpn8_target() else {
@@ -234,7 +234,7 @@ impl Mistral5Rank {
             && k.is_multiple_of(128)
     }
 
-    /// Projects `lm_input [actual_b, hidden]` through INT8-QPN8 Top-32, merges across TP ranks,
+    /// Projects `lm_input [actual_b, hidden]` through QPN8 or QPN4 with FP16 shortlist scoring, merges across TP ranks,
     /// filters by `specs`, samples `d_step ~ q_step`, writes `(d_step, q_step)` into `dist`,
     /// and uploads `d_step` into `out_tok_dev` (`[actual_b]` i32).
     #[allow(clippy::too_many_arguments)]
@@ -266,6 +266,26 @@ impl Mistral5Rank {
         );
         let (hidden, rank) = (self.shared.ctx.hidden_size, self.shared.ctx.rank);
 
+        // При нехватке памяти для QPN4 на любом ранге штатный выбор QPN8
+        // остаётся доступен. Решение о размещении весов общее для всего TP.
+        let compact = self
+            .lm_head
+            .qpn4_draft()
+            .zip(self.lm_head.weight.as_fp16_ptr())
+            .filter(|(w, _)| {
+                self.shared.short_graph
+                    && actual_b == 1
+                    && active_tp == 4
+                    && w.n == vocab_local
+                    && w.k == hidden
+                    && hidden == 3072
+            });
+        let (codes_ptr, scales_ptr, verify_head) = if let Some((w, fp16)) = compact {
+            (w.codes.as_ptr(), w.scales_f16.as_ptr(), fp16.as_ptr())
+        } else {
+            (codes_ptr, scales_ptr, ptr::null())
+        };
+        let use_qpn4 = compact.is_some();
         let mtp = self.mtp_mut()?;
         if mtp
             .stochastic
@@ -287,7 +307,7 @@ impl Mistral5Rank {
                 input: lm_input.as_ptr(),
                 codes: codes_ptr,
                 scales_f16: scales_ptr,
-                fp16_weight: ptr::null(),
+                fp16_weight: verify_head,
                 out_vals: st.d_local_u32.as_mut_ptr() as *mut f32,
                 out_ids: DeviceMutPtr::from_buf_offset(&st.d_local_u32, vals_u32 * 4)
                     .as_typed_mut_ptr::<i32>(),
@@ -297,7 +317,11 @@ impl Mistral5Rank {
                 vocab_offset,
                 ..Default::default()
             };
-            ops_lm_head::lm_head_int8_qpn8_topk_sm70(&desc, k_top as i32, stream)?;
+            if use_qpn4 {
+                ops_lm_head::lm_head_int4_qpn4_topk_sm70(&desc, k_top as i32, stream)?;
+            } else {
+                ops_lm_head::lm_head_int8_qpn8_topk_sm70(&desc, k_top as i32, stream)?;
+            }
         }
 
         let gather_u32s = active_tp * local_u32s;

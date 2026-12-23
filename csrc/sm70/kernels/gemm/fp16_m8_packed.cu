@@ -868,16 +868,16 @@ __global__ __launch_bounds__(256, 4) void fp16_pack_m8_concat_kernel(
     src_ptr = pod.s4;
     local_row = g_row - pod.e3;
   }
-  const size_t dst_off = static_cast<size_t>(idx) * 16;
+  const size_t dst_off = static_cast<size_t>(tg) * tile * 16 + slot * 8;
   if (src_ptr != nullptr) {
     const half* s = src_ptr + static_cast<size_t>(local_row) * k + group * 16;
     *reinterpret_cast<uint4*>(dst_packed + dst_off) =
         __ldg(reinterpret_cast<const uint4*>(s));
-    *reinterpret_cast<uint4*>(dst_packed + dst_off + 8) =
+    *reinterpret_cast<uint4*>(dst_packed + dst_off + tile * 8) =
         __ldg(reinterpret_cast<const uint4*>(s + 8));
   } else {
     *reinterpret_cast<uint4*>(dst_packed + dst_off) = make_uint4(0u, 0u, 0u, 0u);
-    *reinterpret_cast<uint4*>(dst_packed + dst_off + 8) =
+    *reinterpret_cast<uint4*>(dst_packed + dst_off + tile * 8) =
         make_uint4(0u, 0u, 0u, 0u);
   }
 }
@@ -925,7 +925,7 @@ void fp16_m8_packed_kernel(void* __restrict__ output_raw, SplitOutPod split_pod,
   const size_t w_step = static_cast<size_t>(Tile) * 16u;
   const half* w_ptr =
       weight +
-      ((static_cast<size_t>(blockIdx.x) * groups + begin) * Tile + slot) * 16;
+      ((static_cast<size_t>(blockIdx.x) * groups + begin) * Tile * 2 + slot) * 8;
   const half* x0_row =
       (row < m) ? (my_x_base + static_cast<size_t>(row) * lda0) : nullptr;
   const half* x1_row =
@@ -947,7 +947,7 @@ void fp16_m8_packed_kernel(void* __restrict__ output_raw, SplitOutPod split_pod,
   auto load_wa = [&](const half* wp, const half* xp, uint4& wf0, uint4& wf1,
                      uint4& af0, uint4& af1) {
     wf0 = __ldcs(reinterpret_cast<const uint4*>(wp));
-    wf1 = __ldcs(reinterpret_cast<const uint4*>(wp + 8));
+    wf1 = __ldcs(reinterpret_cast<const uint4*>(wp + Tile * 8));
     if (xp != nullptr) {
       af0 = __ldg(reinterpret_cast<const uint4*>(xp));
       af1 = __ldg(reinterpret_cast<const uint4*>(xp + 8));
@@ -959,7 +959,7 @@ void fp16_m8_packed_kernel(void* __restrict__ output_raw, SplitOutPod split_pod,
 
   if (count > 0) {
     load_wa(w_ptr, resolve_xp(begin), w0, w1, a0, a1);
-#pragma unroll 1
+#pragma unroll 2
     for (int i = 0; i + 1 < count; ++i) {
       w_ptr += w_step;
       if (x_ptr != nullptr) x_ptr += 16;

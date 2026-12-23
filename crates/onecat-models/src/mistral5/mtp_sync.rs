@@ -299,8 +299,16 @@ impl Mistral5Rank {
         }
 
         if use_graph {
+            let key = spec_graph_key(MTP_VERIFY_GRAPH_BASE, eff_b, k, max_k);
+            let short = self.shared.short_graph
+                && verify_max_kv <= self.shared.dsa_topk
+                && graph_cache.has(key + crate::SHORT_VERIFY_OFFSET);
             graph_cache.launch(
-                spec_graph_key(MTP_VERIFY_GRAPH_BASE, eff_b, k, max_k),
+                if short {
+                    key + crate::SHORT_VERIFY_OFFSET
+                } else {
+                    key
+                },
                 stream,
             )?;
         } else {
@@ -471,7 +479,17 @@ impl Mistral5Rank {
             && sync.bucket_size == Some(eff_b)
             && graph_cache.has(sync_key)
         {
-            graph_cache.launch(sync_key, stream)?;
+            let short = self.shared.short_graph
+                && max_kv_len <= self.shared.dsa_topk
+                && graph_cache.has(sync_key + crate::SHORT_VERIFY_OFFSET);
+            graph_cache.launch(
+                if short {
+                    sync_key + crate::SHORT_VERIFY_OFFSET
+                } else {
+                    sync_key
+                },
+                stream,
+            )?;
             return Ok(());
         }
         let bt_cap = self.step_io.max_blocks_per_seq_cap as i32;
@@ -538,7 +556,12 @@ impl Mistral5Rank {
     ) -> Result<()> {
         let k = self.active_capture_k()?;
         let bt = self.step_io.max_blocks_per_seq_cap as i32;
-        self.run_mtp_verify_backbone(sess, comm, b, k + 1, self.shared.graph_max_kv_len, bt, st)
+        let bound = if self.mtp_ref()?.capture_short {
+            self.shared.dsa_topk
+        } else {
+            self.shared.graph_max_kv_len
+        };
+        self.run_mtp_verify_backbone(sess, comm, b, k + 1, bound, bt, st)
     }
 
     pub(super) fn prepare_mtp_sync_capture_impl(
@@ -711,18 +734,12 @@ impl Mistral5Rank {
                 stream,
             )?;
         }
-        self.run_mtp_lm_head_argmax(
-            sess,
-            comm,
-            DevicePtr::from_buf(&mtp.d_draft_h_out),
-            eff_b as i32,
-            ctrl.d_next_tok,
-            stream,
-        )?;
+        // Заглушка для записи draft0. Оба пути заново выставляют позицию 0
+        // до потребления токена. Состояние и KV остаются без изменений.
         let commit = OnecatMtpCommitSyncDesc {
             sync_meta: DevicePtr::from_buf(&mtp.d_sync_meta).as_typed_ptr::<i32>(),
             d_last_hidden: mtp.d_draft_h_out.as_ptr(),
-            mtp_d_draft_next_tok: ctrl.d_next_tok.as_const().as_typed_ptr::<i32>(),
+            mtp_d_draft_next_tok: DevicePtr::from_buf(&mtp.d_sync_meta).as_typed_ptr::<i32>(),
             mtp_d_seq_hidden: mtp.d_hidden_slots.as_mut_ptr(),
             mtp_d_seq_draft0: DeviceMutPtr::from_buf(&mtp.d_draft0_tokens)
                 .as_typed_mut_ptr::<i32>(),
@@ -742,6 +759,11 @@ impl Mistral5Rank {
     ) -> Result<()> {
         let k = self.active_capture_k()?;
         let bt = self.step_io.max_blocks_per_seq_cap as i32;
-        self.run_mtp_sync_body(sess, comm, b, k, self.shared.graph_max_kv_len, bt, st)
+        let bound = if self.mtp_ref()?.capture_short {
+            self.shared.dsa_topk
+        } else {
+            self.shared.graph_max_kv_len
+        };
+        self.run_mtp_sync_body(sess, comm, b, k, bound, bt, st)
     }
 }

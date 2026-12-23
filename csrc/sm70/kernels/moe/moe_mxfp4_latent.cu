@@ -206,7 +206,7 @@ __global__ __launch_bounds__(256, 4) void moe_latent_build_mtiles_kernel(
 //      K with deterministic per-tile FP32 reduction.
 // ============================================================================
 
-template <bool IsW1, bool IsNvfp4, bool kPingPong>
+template <bool IsW1, bool IsNvfp4, bool kPingPong, bool Tiny = false>
 __global__ __launch_bounds__(128, (IsW1 && IsNvfp4) ? 6 : 7)
 void moe_latent_qpn_decode_gemm_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
@@ -216,6 +216,11 @@ void moe_latent_qpn_decode_gemm_kernel(
     int K, int topk, float clamp_limit) {
   __shared__ __align__(16) float cs[2][2][128];
 
+  if constexpr (Tiny) {
+    N = IsW1 ? 1024 : 768;
+    K = IsW1 ? 768 : 1024;
+    topk = 10;
+  }
   const int grp = static_cast<int>(blockIdx.y);
   const int beg = __ldg(goff + grp);
   const int cnt = __ldg(goff + grp + 1) - beg;
@@ -243,8 +248,8 @@ void moe_latent_qpn_decode_gemm_kernel(
   const uint8_t* sb = qscales + tile_sg_base * (IsNvfp4 ? 64u : 32u) + lane;
 
 #pragma unroll 1
-  for (int base = 0; base < cnt; base += 8) {
-    const int rows = min(8, cnt - base);
+  for (int base = 0; base < (Tiny ? 1 : cnt); base += 8) {
+    const int rows = Tiny ? min(4, cnt) : min(8, cnt - base);
     const int si = (lane < rows) ? __ldg(perm + beg + base + lane) : 0;
     const int my_slot = __shfl_sync(0xFFFFFFFFu, si, (r < rows) ? r : 0);
     const int src_row = IsW1 ? fast_div_topk(my_slot, topk) : my_slot;
@@ -322,7 +327,7 @@ void moe_latent_qpn_decode_gemm_kernel(
       do_step(q0, q1, s0, s1, std::false_type{});
       do_step(p0, p1, ps0, ps1, std::false_type{});
 
-      if (base + 8 < cnt) {
+      if (!Tiny && base + 8 < cnt) {
         cb -= static_cast<size_t>(n_iters - 2) * 64u;
         sb -= static_cast<size_t>(n_iters - 2) * (IsNvfp4 ? 64u : 32u);
       }
@@ -339,7 +344,7 @@ void moe_latent_qpn_decode_gemm_kernel(
         do_step(q0, q1, s0, s1, it + 1 < n_iters);
       }
 
-      if (base + 8 < cnt) {
+      if (!Tiny && base + 8 < cnt) {
         cb -= static_cast<size_t>(n_iters - 1) * 64u;
         sb -= static_cast<size_t>(n_iters - 1) * (IsNvfp4 ? 64u : 32u);
       }
@@ -356,7 +361,7 @@ void moe_latent_qpn_decode_gemm_kernel(
     float* wcs = cs[t_loc][ks];
 
 #pragma unroll 1
-    for (int row_off = 0; row_off < rows; row_off += 4) {
+    for (int row_off = 0; row_off < (Tiny ? 1 : rows); row_off += 4) {
       if (base > 0 || row_off > 0) __syncthreads();
       const int pass_rows = min(4, rows - row_off);
       if (my_row_off == row_off) {
@@ -1033,10 +1038,19 @@ OnecatStatus moe_latent_run_chunk(
                                            I, H, top_k, clamp_limit);
       st = check_kernel_launch("moe_latent_qpn_decode_bm16_kernel(w1)");
     } else if ((H & 127) == 0) {
+      // На входе только маршруты без повторов внутри top-k одного токена.
+      if (!IsNvfp4 && router_logits_fp32 && M <= 4 && E == 512 &&
+          top_k == 10 && H == 768 && I == 1024) {
+      moe_latent_qpn_decode_gemm_kernel<true, false, true, true>
+          <<<grid_w1, 128, 0, cu_stream>>>(w1_qcodes, w1_qscales, w1_gscales,
+                                           hidden, inter_buf, perm, gids, goff,
+                                           I, H, top_k, clamp_limit);
+      } else {
       moe_latent_qpn_decode_gemm_kernel<true, IsNvfp4, true>
           <<<grid_w1, 128, 0, cu_stream>>>(w1_qcodes, w1_qscales, w1_gscales,
                                            hidden, inter_buf, perm, gids, goff,
                                            I, H, top_k, clamp_limit);
+      }
       st = check_kernel_launch("moe_latent_qpn_decode_gemm_kernel(w1,pp)");
     } else {
       moe_latent_qpn_decode_gemm_kernel<true, IsNvfp4, false>
@@ -1057,10 +1071,19 @@ OnecatStatus moe_latent_run_chunk(
                                            H, I, top_k, 0.0f);
       st = check_kernel_launch("moe_latent_qpn_decode_bm16_kernel(w2)");
     } else if ((I & 127) == 0) {
+      // На входе только маршруты без повторов внутри top-k одного токена.
+      if (!IsNvfp4 && router_logits_fp32 && M <= 4 && E == 512 &&
+          top_k == 10 && H == 768 && I == 1024) {
+      moe_latent_qpn_decode_gemm_kernel<false, false, true, true>
+          <<<grid_w2, 128, 0, cu_stream>>>(w2_qcodes, w2_qscales, w2_gscales,
+                                           inter_buf, w2_dst, perm, gids, goff,
+                                           H, I, top_k, 0.0f);
+      } else {
       moe_latent_qpn_decode_gemm_kernel<false, IsNvfp4, true>
           <<<grid_w2, 128, 0, cu_stream>>>(w2_qcodes, w2_qscales, w2_gscales,
                                            inter_buf, w2_dst, perm, gids, goff,
                                            H, I, top_k, 0.0f);
+      }
       st = check_kernel_launch("moe_latent_qpn_decode_gemm_kernel(w2,pp)");
     } else {
       moe_latent_qpn_decode_gemm_kernel<false, IsNvfp4, false>

@@ -397,6 +397,7 @@ pub(super) struct Mistral5MtpState {
     pub(super) steps: usize,
     pub(super) max_batch: usize,
     pub(super) capture_k: usize,
+    pub(super) capture_short: bool,
     /// `[max_mtp_slots, hidden_size]` FP16 last committed target hidden states.
     pub(super) d_hidden_slots: DeviceBuffer,
     /// `[max_mtp_slots]` INT32 pre-computed `draft_0` token IDs per sequence slot.
@@ -527,6 +528,7 @@ pub(super) fn compute_bt_row_delta(
 /// Thread-safe read-only weights, KV arenas & GDP pool shared between `Mistral5Rank` (Main Path)
 /// and `Mistral5PrefillLaneRunner` (Same-GPU Mini-PD Prefill Lane) via `Arc<Mistral5Shared>`.
 pub(super) struct Mistral5Shared {
+    pub(super) short_graph: bool,
     pub(super) ctx: ModelContext,
     pub(super) weights: Mistral5Weights,
     pub(super) gdn_pool: HybridGdnPool,

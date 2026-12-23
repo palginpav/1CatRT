@@ -199,6 +199,8 @@ pub async fn chat_completions_handler(
                 implicit_thinking,
                 parse_tools,
             );
+        } else if state.parser_family == crate::parsers::ParserFamily::Mistral5 {
+            choice_sampling.пометить_повтор = true;
         }
         let base_mask = match state.prepare_request_token_mask(
             active_mask_constraint,

@@ -479,3 +479,38 @@ fn delta_block_table_upload_preserves_full_row_invariant() {
     assert_eq!(sim.apply(&r10), (0, 150));
     assert_eq!(sim.dirty, 10);
 }
+
+#[test]
+fn допуск_m15_и_изоляция_коротких_графов() {
+    use crate::{
+        MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, SHORT_VERIFY_OFFSET,
+        spec_graph_key,
+    };
+    let applies = |tp, b, k, kv, dim, v, t| super::план_m15(tp, b, k, kv, dim, v, t);
+    let ok = KvCodecKind::Fp16;
+    assert!(applies(4, 1, 3, ok, 3072, 262144, 2048));
+    for (tp, b, k, kv, d, v, t) in [
+        (1, 1, 3, ok, 3072, 262144, 2048),
+        (4, 2, 3, ok, 3072, 262144, 2048),
+        (4, 1, 2, ok, 3072, 262144, 2048),
+        (4, 1, 0, ok, 3072, 262144, 2048),
+        (4, 1, 3, KvCodecKind::Fp8E4m3, 3072, 262144, 2048),
+        (4, 1, 3, ok, 4096, 262144, 2048),
+        (4, 1, 3, ok, 3072, 131072, 2048),
+        (4, 1, 3, ok, 3072, 262144, 4096),
+    ] {
+        assert!(!applies(tp, b, k, kv, d, v, t));
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    for phase in [
+        MTP_DRAFT_GRAPH_BASE,
+        MTP_VERIFY_GRAPH_BASE,
+        MTP_SYNC_GRAPH_BASE,
+    ] {
+        for k in 1..=3 {
+            let key = spec_graph_key(phase, 1, k, 3);
+            assert!(keys.insert(key));
+            assert!(keys.insert(key + SHORT_VERIFY_OFFSET));
+        }
+    }
+}

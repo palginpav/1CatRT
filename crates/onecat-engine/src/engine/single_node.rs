@@ -18,7 +18,9 @@ use parking_lot::Mutex;
 #[cfg(test)]
 use tokenizers::Tokenizer;
 
-use crate::scheduler::{ContinuousScheduler, DeferredToken, ScheduledWork};
+use crate::scheduler::{
+    ContinuousScheduler, DeferredToken, ScheduledWork, петли::Корректор
+};
 use crate::tokenizer::TokenizerDecode;
 
 use super::lane_boot::{
@@ -80,6 +82,9 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         pool.attach_wake(Arc::clone(&shared));
     }
 
+    let cfg = &sched_cfg;
+    let mut корректор =
+        Корректор::новый(cfg.model_family, cfg.tp_size, cfg.max_concurrency);
     let mut metrics = LoopMetrics::new();
     let mut pending_acks: VecDeque<PendingAck> = VecDeque::new();
     let mut pending_emissions: Vec<DeferredToken> = Vec::new();
@@ -154,7 +159,9 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
 
     macro_rules! dispatch_next {
         ($work:expr) => {{
-            let is_mtp = matches!(&$work, ScheduledWork::MtpRound(_));
+            let mut work = $work;
+            корректор.подготовить(&scheduler, &mut work);
+            let is_mtp = matches!(&work, ScheduledWork::MtpRound(_));
             if !is_mtp && !flush_deferred_sync!() {
                 false
             } else {
@@ -166,7 +173,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 let dirty_kv_generations = scheduler.drain_dirty_kv_generations();
                 let kv_overflow_active = scheduler.has_active_kv_overflow();
                 let mut needs_excl = captured_graphs.needs_exclusive_primary(
-                    &$work,
+                    &work,
                     &graph_buckets,
                     &mtp_graph_buckets,
                     graph_max_kv_len,
@@ -192,14 +199,14 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     limits: (graph_max_kv_len, mtp_steps, ctrl),
                 };
                 let is_prefill =
-                    matches!(&$work, ScheduledWork::Standard(s) if !s.input.is_pure_decode);
+                    matches!(&work, ScheduledWork::Standard(s) if !s.input.is_pure_decode);
                 // Releases already handed to a Main worker must also precede Lane reuse.
-                let releases = match &$work {
+                let releases = match &work {
                     ScheduledWork::Standard(s) => !s.released_gdn_slots.is_empty(),
                     ScheduledWork::MtpRound(s) => !s.released_gdn_slots.is_empty(),
                 };
                 inflight = dispatch_work(
-                    $work,
+                    work,
                     &worker_txs,
                     &graph_buckets,
                     &mtp_graph_buckets,
@@ -434,12 +441,15 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                     fatal_exit = true;
                     break;
                 }
-                if let Some((sampled_tokens, step_logprobs, lookahead_launched)) = reply {
+                if let Some((mut ids, mut logps, lookahead_launched)) = reply {
+                    if !lookahead_launched && scheduled.input.is_pure_decode {
+                        корректор.выбор(&scheduler, &mut ids, None, &mut logps, &*tokenizer);
+                    }
                     commit_standard_step(
                         &mut scheduler,
                         &scheduled,
-                        &sampled_tokens,
-                        step_logprobs.as_deref(),
+                        &ids,
+                        logps.as_deref(),
                         &tokenizer,
                         (&mut pending_emissions, &mut seq_generated, &mut metrics),
                         cur.started_at.elapsed().as_secs_f64(),
@@ -589,7 +599,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 }
             }
             ScheduledWork::MtpRound(scheduled_mtp) => {
-                let Some(reply) =
+                let Some(mut reply) =
                     recv_rank0_mtp_round_paced(&worker_done_rxs[0], &mtp_pacer, cur.started_at)
                 else {
                     shared.gpu_step_tokens.store(0, Ordering::Release);
@@ -600,6 +610,11 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                 shared.gpu_step_tokens.store(0, Ordering::Release);
                 if world_size > 1 {
                     pending_acks.push_back(PendingAck::MtpRoundTail);
+                }
+                if !reply.sync_launched_in_round && reply.accepted_counts.is_some() {
+                    let counts = reply.accepted_counts.as_deref_mut();
+                    let (ids, lp) = (&mut reply.verify, &mut reply.logprobs);
+                    корректор.выбор(&scheduler, ids, counts, lp, &*tokenizer);
                 }
                 let active_seqs = scheduled_mtp.seq_ids.len();
                 let active_k = scheduled_mtp.round.mtp_steps.max(0) as usize;
