@@ -22,6 +22,8 @@ pub(crate) mod prefix;
 mod spec_cost;
 mod tail_snapshot;
 mod vision_prefix;
+#[path = "петли.rs"]
+pub(crate) mod петли;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;

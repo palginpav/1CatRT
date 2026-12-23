@@ -1378,6 +1378,8 @@ OnecatStatus dispatch_dcp_token_sparse_mqa(
 
 }  // namespace
 
+#include "порядок.cuh"
+
 extern "C" {
 
 OnecatStatus onecat_attn_dcp_token_sparse_mqa(
@@ -1394,7 +1396,7 @@ OnecatStatus onecat_attn_dcp_token_sparse_mqa(
       desc->v_cache == nullptr || desc->block_table == nullptr ||
       desc->seq_lens == nullptr || desc->out_local == nullptr ||
       (desc->top_k > 0 && desc->topk_tokens == nullptr &&
-       desc->topk_stride != -1) ||
+       desc->topk_stride != -1 && desc->topk_stride != -2) ||
       (desc->dcp_size > 1 && desc->lse_local == nullptr)) {
     onecat::detail::set_last_error(
         "onecat_attn_dcp_token_sparse_mqa: null required tensor pointer");
@@ -1423,6 +1425,27 @@ OnecatStatus onecat_attn_dcp_token_sparse_mqa(
                                       "onecat_attn_dcp_token_sparse_mqa");
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+
+  OnecatDcpTokenSparseMqaDesc local;
+  if (desc->topk_tokens == nullptr && desc->topk_stride == -2 &&
+      desc->dcp_size == 4 && desc->block_size == 16 && desc->top_k == 2048 &&
+      desc->num_seqs == 1 && desc->query_positions && desc->head_dim == 256 &&
+      desc->num_tokens >= 1 && desc->num_tokens <= 4 &&
+      desc->max_q_len == desc->num_tokens && desc->workspace &&
+      desc->workspace_bytes >= (1u<<20)) {
+    local = *desc;
+    local.workspace_bytes -= size_t(desc->num_tokens) * 2048 * 4;
+    int* buf = reinterpret_cast<int*>(static_cast<char*>(desc->workspace) + local.workspace_bytes);
+    order_short_tp4<<<desc->num_tokens,256,0,cu_stream>>>(desc->block_table,
+        desc->query_positions,desc->seq_lens,buf,desc->max_blocks_per_seq,desc->virtual_dummy_block);
+    const auto rc=onecat::detail::check_cuda(cudaGetLastError(),"short order");
+    if (rc != ONECAT_OK) return rc;
+    local.topk_tokens = buf;
+    local.topk_stride = 2048;
+    desc = &local;
+  } else if (desc->topk_stride == -2 && desc->topk_tokens == nullptr) {
+    return ONECAT_ERR_INVALID_ARG;
+  }
 
   switch (desc->kv_codec) {
     case ONECAT_KV_FP16:

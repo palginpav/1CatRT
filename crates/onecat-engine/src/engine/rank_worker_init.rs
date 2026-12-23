@@ -241,36 +241,50 @@ pub(super) fn capture_mtp_bucket_lockstep(
         },
         |r| r.forward_mtp_draft_prepared(sess, comm, b, stream),
     );
-    let verify_res = capture_mtp_phase(
-        runner,
-        graph_cache,
-        bar,
-        abort,
-        spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, k, max_k) | graph_key_bit,
-        stream,
-        |r| {
-            r.prepare_mtp_verify_capture(sess, b, stream)?;
-            r.forward_mtp_verify_prepared(sess, comm, b, stream)?;
-            stream_sync(stream)?;
-            Ok(())
-        },
-        |r| r.forward_mtp_verify_prepared(sess, comm, b, stream),
-    );
-    let sync_res = capture_mtp_phase(
-        runner,
-        graph_cache,
-        bar,
-        abort,
-        spec_graph_key(MTP_SYNC_GRAPH_BASE, b, k, max_k) | graph_key_bit,
-        stream,
-        |r| {
-            r.prepare_mtp_sync_capture(sess, b, stream)?;
-            r.forward_mtp_sync_prepared(sess, comm, b, stream)?;
-            stream_sync(stream)?;
-            Ok(())
-        },
-        |r| r.forward_mtp_sync_prepared(sess, comm, b, stream),
-    );
+    // Отдельные ключи проверки и синхронизации, не пересекаются
+    // с ключами полного контекста и вторичными ширинами MTP.
+    let mut verify_res = Ok(());
+    for short in [false, true] {
+        if short && !runner.set_short_verify(true) {
+            break;
+        }
+        let offset = if short {
+            onecat_models::SHORT_VERIFY_OFFSET
+        } else {
+            0
+        };
+        for phase in [MTP_VERIFY_GRAPH_BASE, MTP_SYNC_GRAPH_BASE] {
+            let sync = phase == MTP_SYNC_GRAPH_BASE;
+            let result = capture_mtp_phase(
+                runner,
+                graph_cache,
+                bar,
+                abort,
+                (spec_graph_key(phase, b, k, max_k) + offset) | graph_key_bit,
+                stream,
+                |r| {
+                    if sync {
+                        r.prepare_mtp_sync_capture(sess, b, stream)?;
+                        r.forward_mtp_sync_prepared(sess, comm, b, stream)?;
+                    } else {
+                        r.prepare_mtp_verify_capture(sess, b, stream)?;
+                        r.forward_mtp_verify_prepared(sess, comm, b, stream)?;
+                    }
+                    stream_sync(stream)?;
+                    Ok(())
+                },
+                |r| {
+                    if sync {
+                        r.forward_mtp_sync_prepared(sess, comm, b, stream)
+                    } else {
+                        r.forward_mtp_verify_prepared(sess, comm, b, stream)
+                    }
+                },
+            );
+            verify_res = verify_res.and(result);
+        }
+    }
+    runner.set_short_verify(false);
     runner.set_mtp_capture_width(max_k);
 
     let aborted = ctx.mtp_graph_abort.load(Ordering::Acquire);
@@ -280,7 +294,7 @@ pub(super) fn capture_mtp_bucket_lockstep(
     }
     ctx.graph_barrier.wait();
 
-    if let Err(e) = draft_res.and(verify_res).and(sync_res) {
+    if let Err(e) = draft_res.and(verify_res) {
         if strict_fail {
             bail!(
                 "MTP CUDA Graph capture failed for B={bucket} k={k} on rank {}: {e}",
@@ -622,23 +636,5 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::host_kv_slab::should_clear_gdn_buf_on_evict;
-    use super::resolve_spec_capture_widths;
-
-    #[test]
-    fn gdn_host_buf_cleared_only_when_l2_slot_reassigned_to_different_hash() {
-        assert!(!should_clear_gdn_buf_on_evict(None, 0xAAAA));
-        assert!(!should_clear_gdn_buf_on_evict(Some(0xAAAA), 0xAAAA));
-        assert!(should_clear_gdn_buf_on_evict(Some(0xAAAA), 0xBBBB));
-    }
-
-    #[test]
-    fn resolve_spec_capture_widths_respects_track_a_and_sanitizes_track_b() {
-        let f = resolve_spec_capture_widths;
-        assert!(f(0, true, vec![7, 3, 1]).is_empty());
-        assert_eq!(f(7, false, vec![7, 3, 1]), [7]);
-        assert_eq!(f(7, true, vec![1, 7, 3, 3, 0, 9]), [7, 3, 1]);
-        assert_eq!(f(4, true, vec![]), [4]);
-    }
-}
+#[path = "rank_worker_init_tests.rs"]
+mod tests;

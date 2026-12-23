@@ -66,6 +66,7 @@ pub trait TokenMaskProvider: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct SamplingParams {
     pub защита: Option<crate::scheduler::защита::Профиль>,
+    pub пометить_повтор: bool,
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: i32,
@@ -90,6 +91,7 @@ impl Default for SamplingParams {
     fn default() -> Self {
         Self {
             защита: None,
+            пометить_повтор: false,
             temperature: 0.0,
             top_p: 1.0,
             top_k: -1,

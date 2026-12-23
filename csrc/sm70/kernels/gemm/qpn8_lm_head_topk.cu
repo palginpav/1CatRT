@@ -207,6 +207,148 @@ __global__ __launch_bounds__(256, 4) void lm_head_int8_qpn8_topk_stage1_kernel(
   }
 }
 
+template <bool kDirectAll>
+__global__ __launch_bounds__(256, 4) void lm_head_int8_qpn8_topk_stage1_kernel_mistral5(
+    const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
+    const half* __restrict__ input, int n, int m, int k, int vocab_offset) {
+  alignas(16) __shared__ float s_part[8][8][33];
+
+  const int bid = static_cast<int>(blockIdx.x);
+  const int num_ctas = static_cast<int>(gridDim.x);
+  const int row_tile_base = static_cast<int>(blockIdx.y) * 8;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int quad = (lane >> 2) & 3;
+  const int row = (lane & 3) + ((lane & 16) ? 4 : 0);
+
+  float rb1 = kQpn8NegInf;
+  float rb2 = kQpn8NegInf;
+  float rb3 = kQpn8NegInf;
+  float rb4 = kQpn8NegInf;
+  int32_t ri1 = 0x7fffffff;
+  int32_t ri2 = 0x7fffffff;
+  int32_t ri3 = 0x7fffffff;
+  int32_t ri4 = 0x7fffffff;
+
+  const int n_tiles32 = n >> 5;
+  const int groups_k16 = k >> 4;
+  const int num_kb = k >> 7;
+  const int safe_row =
+      (row_tile_base + row < m) ? (row_tile_base + row) : (m - 1);
+  const half* xp_row = input + static_cast<size_t>(safe_row) * k;
+
+  for (int tile32 = bid; tile32 < n_tiles32; tile32 += num_ctas) {
+    const int col_base = tile32 * 32;
+    const int c0_loc = quad * 8 + (((lane >> 1) & 1) << 1);
+
+    float tot[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int kb = warp; kb < num_kb; kb += 8) {
+      const int group_begin = kb * 8;
+      const uint4* cp =
+          reinterpret_cast<const uint4*>(codes) +
+          (static_cast<size_t>(tile32) * groups_k16 + group_begin) * 32 + lane;
+      const float sc_lane = __half2float(
+          __ldg(group_scales + static_cast<size_t>(kb) * n + col_base + lane));
+      const float sc0 = __shfl_sync(0xffffffffu, sc_lane, c0_loc + 0);
+      const float sc1 = __shfl_sync(0xffffffffu, sc_lane, c0_loc + 1);
+      const float sc4 = __shfl_sync(0xffffffffu, sc_lane, c0_loc + 4);
+      const float sc5 = __shfl_sync(0xffffffffu, sc_lane, c0_loc + 5);
+
+      float sub[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 4
+      for (int step = 0; step < 8; ++step) {
+        const uint4 cur_p = __ldcs(cp + step * 32);
+        const half* xp = xp_row + (group_begin + step) * 16;
+        const uint4 in01 = __ldg(reinterpret_cast<const uint4*>(xp));
+        const uint4 in23 = __ldg(reinterpret_cast<const uint4*>(xp + 8));
+        unsigned b0, b1, b2, b3, b4, b5, b6, b7;
+        int8x8_to_u32x4_fast(make_uint2(cur_p.x, cur_p.y), b0, b1, b2, b3);
+        int8x8_to_u32x4_fast(make_uint2(cur_p.z, cur_p.w), b4, b5, b6, b7);
+        FP16_MMA_8N8K4(sub, in01.x, in01.y, b0, b1);
+        FP16_MMA_8N8K4(sub, in01.z, in01.w, b2, b3);
+        FP16_MMA_8N8K4(sub, in23.x, in23.y, b4, b5);
+        FP16_MMA_8N8K4(sub, in23.z, in23.w, b6, b7);
+      }
+      tot[0] = fmaf(sub[0], sc0, tot[0]);
+      tot[1] = fmaf(sub[1], sc1, tot[1]);
+      tot[2] = fmaf(sub[2], sc0, tot[2]);
+      tot[3] = fmaf(sub[3], sc1, tot[3]);
+      tot[4] = fmaf(sub[4], sc4, tot[4]);
+      tot[5] = fmaf(sub[5], sc5, tot[5]);
+      tot[6] = fmaf(sub[6], sc4, tot[6]);
+      tot[7] = fmaf(sub[7], sc5, tot[7]);
+    }
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int out_r = (i & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
+      const int out_c =
+          quad * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+      s_part[warp][out_r][out_c] = tot[i];
+    }
+    __syncthreads();
+
+    const int out_row = row_tile_base + warp;
+    if (out_row < m) {
+      float val = (s_part[0][warp][lane] + s_part[1][warp][lane]) +
+                  (s_part[2][warp][lane] + s_part[3][warp][lane]) +
+                  (s_part[4][warp][lane] + s_part[5][warp][lane]) +
+                  (s_part[6][warp][lane] + s_part[7][warp][lane]);
+      if (isnan(val)) val = kQpn8NegInf;
+      const int32_t id = vocab_offset + col_base + lane;
+      if constexpr (kDirectAll) {
+        g_qpn8_topk_flat_val[out_row][col_base + lane] = val;
+        g_qpn8_topk_flat_id[out_row][col_base + lane] = id;
+      } else {
+        // Extract exact top-4 from the 32 lanes via 4 warp-argmax passes.
+#pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+          float mv = val;
+          int32_t mi = id;
+          int ml = lane;
+#pragma unroll
+          for (int mask = 16; mask > 0; mask >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, mv, mask);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, mi, mask);
+            const int ol = __shfl_xor_sync(0xffffffffu, ml, mask);
+            if (topk_better(ov, oi, mv, mi)) {
+              mv = ov;
+              mi = oi;
+              ml = ol;
+            }
+          }
+          const int win_lane = __shfl_sync(0xffffffffu, ml, 0);
+          if (lane == 0) {
+            topk_insert4(mv, mi, rb1, ri1, rb2, ri2, rb3, ri3, rb4, ri4);
+          }
+          if (lane == win_lane) {
+            val = kQpn8NegInf;
+          }
+        }
+      }
+    }
+    if (tile32 + num_ctas < n_tiles32) {
+      __syncthreads();
+    }
+  }
+
+  if constexpr (!kDirectAll) {
+    const int out_row = row_tile_base + warp;
+    if (lane == 0 && out_row < m) {
+      const int base = bid * 4;
+      g_qpn8_topk_flat_val[out_row][base + 0] = rb1;
+      g_qpn8_topk_flat_id[out_row][base + 0] = ri1;
+      g_qpn8_topk_flat_val[out_row][base + 1] = rb2;
+      g_qpn8_topk_flat_id[out_row][base + 1] = ri2;
+      g_qpn8_topk_flat_val[out_row][base + 2] = rb3;
+      g_qpn8_topk_flat_id[out_row][base + 2] = ri3;
+      g_qpn8_topk_flat_val[out_row][base + 3] = rb4;
+      g_qpn8_topk_flat_id[out_row][base + 3] = ri4;
+    }
+  }
+}
+
 // Stage 2: Exact top-`keep` selection over `total_cands <= 1280` candidates per
 // row. When `kWriteCert == false`, writes final sorted `(out_vals, out_ids)`;
 // when `kWriteCert == true`, writes top-`keep` IDs into `g_qpn8_cert_id` for
@@ -427,11 +569,19 @@ extern "C" OnecatStatus onecat_lm_head_int8_qpn8_topk_sm70(
     const int num_ctas =
         (n_tiles32 < kQpn8TopkGridX) ? n_tiles32 : kQpn8TopkGridX;
     total_cands = num_ctas * 4;
-    lm_head_int8_qpn8_topk_stage1_kernel<false>
-        <<<dim3(num_ctas, row_tiles), 256, 0, cu_stream>>>(
-            static_cast<const uint8_t*>(desc->codes),
-            static_cast<const half*>(desc->scales_f16),
-            static_cast<const half*>(desc->input), n, m, k, desc->vocab_offset);
+    if (m == 1 && n == 65536 && k == 3072 && top_k == 32) {
+      lm_head_int8_qpn8_topk_stage1_kernel_mistral5<false>
+          <<<dim3(num_ctas, row_tiles), 256, 0, cu_stream>>>(
+              static_cast<const uint8_t*>(desc->codes),
+              static_cast<const half*>(desc->scales_f16),
+              static_cast<const half*>(desc->input), n, m, k, desc->vocab_offset);
+    } else {
+      lm_head_int8_qpn8_topk_stage1_kernel<false>
+          <<<dim3(num_ctas, row_tiles), 256, 0, cu_stream>>>(
+              static_cast<const uint8_t*>(desc->codes),
+              static_cast<const half*>(desc->scales_f16),
+              static_cast<const half*>(desc->input), n, m, k, desc->vocab_offset);
+    }
   }
   OnecatStatus st = check_kernel_launch("lm_head_int8_qpn8_topk_stage1");
   if (st != ONECAT_OK) return st;

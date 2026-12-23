@@ -254,7 +254,7 @@ pub(crate) fn build_sampling_params(inp: SamplingInput<'_>) -> SamplingParams {
         top_logprobs: inp.top_logprobs.unwrap_or(0).min(MAX_TOP_LOGPROBS),
         n: inp.n.unwrap_or(1).clamp(1, MAX_CHOICES_N),
         session_id: inp.session_id,
-        защита: None,
+        ..SamplingParams::default()
     }
 }
 

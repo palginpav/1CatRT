@@ -71,7 +71,7 @@ void fp16_m16_packed_kernel(void* __restrict__ output_raw,
   const size_t w_step = static_cast<size_t>(Tile) * 16u;
   const half* w_ptr =
       weight +
-      ((static_cast<size_t>(blockIdx.x) * groups + begin) * Tile + slot) * 16;
+      ((static_cast<size_t>(blockIdx.x) * groups + begin) * Tile * 2 + slot) * 8;
   const half* x0_r0 =
       (row0 < m) ? (my_x_base + static_cast<size_t>(row0) * lda0) : nullptr;
   const half* x0_r1 =
@@ -103,7 +103,7 @@ void fp16_m16_packed_kernel(void* __restrict__ output_raw,
 
   if (count > 0) {
     uint4 w0 = __ldcs(reinterpret_cast<const uint4*>(w_ptr));
-    uint4 w1 = __ldcs(reinterpret_cast<const uint4*>(w_ptr + 8));
+    uint4 w1 = __ldcs(reinterpret_cast<const uint4*>(w_ptr + Tile * 8));
     if (has_g1) {
 #pragma unroll 1
       for (int i = 0; i < count; ++i) {
@@ -114,7 +114,7 @@ void fp16_m16_packed_kernel(void* __restrict__ output_raw,
         if (i + 1 < count) {
           w_ptr += w_step;
           nw0 = __ldcs(reinterpret_cast<const uint4*>(w_ptr));
-          nw1 = __ldcs(reinterpret_cast<const uint4*>(w_ptr + 8));
+          nw1 = __ldcs(reinterpret_cast<const uint4*>(w_ptr + Tile * 8));
         }
         const uint4 a0_lo = (p0 != nullptr)
                                 ? __ldg(reinterpret_cast<const uint4*>(p0))
@@ -151,7 +151,7 @@ void fp16_m16_packed_kernel(void* __restrict__ output_raw,
         if (i + 1 < count) {
           w_ptr += w_step;
           nw0 = __ldcs(reinterpret_cast<const uint4*>(w_ptr));
-          nw1 = __ldcs(reinterpret_cast<const uint4*>(w_ptr + 8));
+          nw1 = __ldcs(reinterpret_cast<const uint4*>(w_ptr + Tile * 8));
         }
         const uint4 a0_lo = (p0 != nullptr)
                                 ? __ldg(reinterpret_cast<const uint4*>(p0))

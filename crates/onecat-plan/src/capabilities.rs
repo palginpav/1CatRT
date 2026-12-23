@@ -54,6 +54,11 @@ pub struct ModelCapabilities {
 }
 
 impl ModelFamily {
+    /// Token IDs and syntax of the bounded reasoning-loop correction are Tekken-specific.
+    pub const fn supports_formula_loop_correction(self) -> bool {
+        matches!(self, Self::Mistral5)
+    }
+
     /// Returns the static declarative execution capabilities for this model family.
     #[inline]
     pub const fn capabilities(self) -> ModelCapabilities {

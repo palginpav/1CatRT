@@ -234,6 +234,51 @@ fn compute_warmup_vram_reserve(
     down_rep_res + static_m8_res + qpn_lm_res
 }
 
+/// Специальный порядок пар DCP допустим только при полном причинном покрытии.
+fn шаг_индекса(
+    sh: &types::Mistral5Shared,
+    args: &dsa::DsaLayerArgs<'_>,
+    dense_causal: bool,
+    dcp: usize,
+    ws_bytes: usize,
+) -> i32 {
+    if !dense_causal {
+        return sh.dsa_topk;
+    }
+    if sh.short_graph
+        && args.max_kv_len == sh.dsa_topk
+        && args.num_seqs == 1
+        && args.num_tokens <= 4
+        && args.num_tokens == args.max_q_len
+        && dcp == 4
+        && sh.dsa_topk == 2048
+        && sh.dsa_kv.block_size == 16
+        && ws_bytes >= (1 << 20)
+    {
+        -2
+    } else {
+        -1
+    }
+}
+
+pub(super) fn план_m15(
+    tp: usize,
+    batch: usize,
+    width: usize,
+    kv: onecat_plan::KvCodecKind,
+    hidden: usize,
+    vocab: usize,
+    topk: usize,
+) -> bool {
+    tp == 4
+        && batch == 1
+        && width == 3
+        && kv == onecat_plan::KvCodecKind::Fp16
+        && hidden == 3072
+        && vocab == 262144
+        && topk == 2048
+}
+
 impl Mistral5Rank {
     /// Loads Mistral 5 (`NemoChonk`) weights, fuses projections, prepacks QPN routed experts,
     /// allocates DCP-DSA KV + GDP recurrent state + optional MTP3 runtime pools, and returns
@@ -304,7 +349,25 @@ impl Mistral5Rank {
             plan,
         );
 
+        // Допуск M15 совпадает с проверенным профилем TP4. Сами веса не меняются.
+        let short_graph = weights.mtp.is_some()
+            && plan.pp_size <= 1
+            && plan.enable_cudagraph
+            && dcp_size == 4
+            && план_m15(
+                tp,
+                plan.max_concurrency,
+                plan.mtp_steps,
+                plan.kv_codec,
+                model_cfg.hidden_size,
+                model_cfg.vocab_size,
+                model_cfg.dsa_topk,
+            );
+        if short_graph && rank == 0 {
+            tracing::info!("Mistral5 M15: short verify/sync, FP16 target");
+        }
         let shared = Arc::new(Mistral5Shared {
+            short_graph,
             ctx,
             weights,
             gdn_pool: alloc.gdn_pool,
